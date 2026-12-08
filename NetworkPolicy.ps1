@@ -63,11 +63,11 @@ function Assert-GuardClientsStopped([object[]]$Rules) {
     if (Get-RecoveryCoworkService) { throw 'Завершите службу Cowork перед снятием защиты.' }
 }
 
-function Restore-OwnedNetworkPolicy {
+function Restore-OwnedNetworkPolicy([switch]$PreviousBoot) {
     $rules = @(Get-OwnedFirewall PersistentStore)
     $hadDns = @(Get-OwnedDns).Count -gt 0
     if (-not $rules.Count -and -not $hadDns) { return }
-    Assert-GuardClientsStopped $rules
+    if (-not $PreviousBoot) { Assert-GuardClientsStopped $rules }
     if ($hadDns) { Remove-OwnedDns }
     foreach ($rule in $rules) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     if ($hadDns) { Clear-DnsClientCache }

@@ -123,13 +123,16 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     Assert-Restored
     if (-not $engine.WaitForExit(5000) -or -not $client.WaitForExit(5000)) { throw 'Recovery failed to contain the live backend or client.' }
 
-    # Boot-equivalent stale owner: the same SYSTEM action runs with process identities from the previous session.
+    # A new client can already be running when the startup trigger runs after a restart.
     New-OwnedFixtureRules
+    $startupClient = Start-Process -FilePath $fixtureProgram -WindowStyle Hidden -PassThru
+    $processes.Add($startupClient)
     $state.LauncherStart = 1L
     Register-NetworkRecoveryTask $state $policySource
     Start-ScheduledTask -TaskName $state.Task
     Wait-Until { Test-TaskRemoved }
     Assert-Restored
+    if ($startupClient.HasExited) { throw 'Recovery stopped a client that started after the previous session ended.' }
 } finally {
     if (Get-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue
@@ -150,4 +153,4 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     foreach ($file in $fixtureProgram, $watchScript) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($temp)
 }
-'Windows Task Scheduler, live watcher crash, stale boot identities, scoped Firewall/NRPT and client isolation passed.'
+'Windows Task Scheduler, live watcher crash, previous-boot recovery with a new client, scoped Firewall/NRPT and client isolation passed.'
