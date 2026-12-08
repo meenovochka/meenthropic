@@ -1,0 +1,117 @@
+﻿$ErrorActionPreference = 'Stop'
+$appRoot = Split-Path -Parent $PSScriptRoot
+$app = [IO.File]::ReadAllText((Join-Path $appRoot 'NativeApp.ps1'))
+$app = $app.Replace('$PSScriptRoot', '$appRoot') -replace '(?m)^\$timer\.Start\(\)\r?$', '' -replace '(?m)^\[void\]\$window\.ShowDialog\(\)\r?$', ''
+. ([ScriptBlock]::Create($app))
+
+function New-InspectionFixture([DateTime]$Started) {
+    $process = [pscustomobject]@{ HasExited = $false; Killed = $false; Disposed = $false }
+    $process | Add-Member ScriptMethod Kill { $this.Killed = $true; $this.HasExited = $true }
+    $process | Add-Member ScriptMethod WaitForExit { param($Milliseconds) return $this.HasExited }
+    $process | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
+    [pscustomobject]@{
+        Action = 'Inspect'; Process = $process; Started = $Started
+        Result = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-test-' + [guid]::NewGuid().ToString('N') + '.json')
+    }
+}
+
+$pending = New-InspectionFixture ([DateTime]::UtcNow)
+$script:policy = $pending
+$ui.ProfilePath.Text = ''
+if ($ui.Connect.IsEnabled) { throw 'Connection setup is enabled without a WireGuard profile.' }
+$ui.ProfilePath.Text = 'C:\fixture\WireGuard.conf'
+Update-View
+if (-not $ui.Browse.IsEnabled -or -not $ui.Connect.IsEnabled) {
+    throw 'A read-only inspection disabled profile selection or connection setup.'
+}
+if ($ui.Launch.IsEnabled) { throw 'Claude became launchable before protection was verified.' }
+if ($ui.Message.Text -notmatch 'Подготовить подключение') { throw 'The ready-to-connect hint was not shown.' }
+if (-not $ui.Message.IsReadOnly) { throw 'The connection message is editable.' }
+$ui.Message.SelectAll()
+if ($ui.Message.SelectedText -ne $ui.Message.Text -or -not [Windows.Input.ApplicationCommands]::Copy.CanExecute($null, $ui.Message)) {
+    throw 'The connection message cannot be selected and copied.'
+}
+
+$pending.Started = [DateTime]::UtcNow.AddSeconds(-7)
+Read-Policy
+if ($script:policy -or -not $pending.Process.Killed -or -not $pending.Process.Disposed) {
+    throw 'An expired inspection was not stopped and cleared.'
+}
+if (-not $ui.Connect.IsEnabled) { throw 'The timed-out inspection left the window disabled.' }
+
+$script:engine = [pscustomobject]@{}
+$script:guard = [pscustomobject]@{ Armed = $false; HasRules = $true }
+Update-View
+if (-not $ui.Connect.IsEnabled -or $ui.Browse.IsEnabled -or $ui.Launch.IsEnabled) {
+    throw 'A failed guard did not allow retrying with the running tunnel while Claude stayed disabled.'
+}
+$script:engine = $null
+
+function Assert-Banner([string]$Tone, [string]$StartColor) {
+    Update-View
+    $gradient = $ui.ConnectionBanner.Background
+    if ($ui.ConnectionBanner.Tag -ne $Tone -or
+        $gradient -isnot [Windows.Media.LinearGradientBrush] -or
+        $gradient.GradientStops[0].Color.ToString() -ne $StartColor) {
+        throw "The connection banner did not show the expected tone for $Tone."
+    }
+}
+
+$script:guard = $null
+Assert-Banner Idle '#FF20372A'
+$script:startingConnection = $true
+Assert-Banner Busy '#FF53381E'
+if ($ui.Connect.IsEnabled -or $ui.Launch.IsEnabled) { throw 'A primary action is enabled while starting the engine.' }
+$script:startingConnection = $false
+
+function Get-ClaudeDesktopState($Package) {
+    [pscustomobject]@{ DesktopRunning = $script:mockClaudeRunning; CanStop = $script:mockClaudeRunning; Label = 'Test' }
+}
+function Test-ClaudeRunning { return $script:mockClaudeRunning }
+function Invoke-LocalApi($Registration, $Operation, $Method) {
+    if ($Operation -ne 'lock' -or $Method -ne 'POST') { throw 'Unexpected network action from design test.' }
+    return [pscustomobject]@{ Unlocked = $false; Logging = $true; Accepted = 2 }
+}
+$script:mockClaudeRunning = $false
+$script:engine = [pscustomobject]@{}
+$script:guard = [pscustomobject]@{ Armed = $true; HasRules = $true }
+$script:probe = [pscustomobject]@{}
+Assert-Banner Busy '#FF53381E'
+if ($ui.Launch.Visibility -ne 'Collapsed') { throw 'Launch is visible while the first probe is running.' }
+$script:probe = $null
+$script:connectionFailed = $true
+Assert-Banner Error '#FF532C2B'
+if (-not $ui.Connect.IsEnabled -or -not $ui.Probe.IsEnabled) { throw 'The failed probe cannot be retried.' }
+function Start-Probe { $script:retriedProbe = $true }
+$script:retriedProbe = $false
+$ui.Connect.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+if (-not $script:retriedProbe) { throw 'Retry did not call the tunnel probe.' }
+
+$script:connectionFailed = $false
+$script:checked = [pscustomobject]@{ DNS = $true; HTTPS = 403 }
+Assert-Banner Ready '#FF245437'
+if (-not $ui.Launch.IsEnabled -or $ui.Launch.Visibility -ne 'Visible' -or $ui.Connect.Visibility -ne 'Collapsed') {
+    throw 'The verified tunnel did not expose launch as its primary action.'
+}
+$script:mockClaudeRunning = $true
+$script:launched = $true
+$script:status = [pscustomobject]@{ Unlocked = $true; Logging = $true; Accepted = 2 }
+Assert-Banner Ready '#FF245437'
+if ($ui.Launch.IsEnabled) { throw 'The running Claude can be launched a second time.' }
+$ui.LockButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+Assert-Banner Error '#FF532C2B'
+if (-not $ui.Launch.IsEnabled -or $ui.BannerTitle.Text -notmatch 'заблокирована') {
+    throw 'A manual network lock did not show the block and the resume action.'
+}
+$script:mockClaudeRunning = $false
+$script:engine = $null
+
+$onClose = New-InspectionFixture ([DateTime]::UtcNow)
+$script:policy = $onClose
+$script:closed = $false
+$window.Add_Closed({ $script:closed = $true })
+$window.Close()
+if (-not $script:closed -or -not $onClose.Process.Killed -or -not $onClose.Process.Disposed) {
+    throw 'A pending read-only inspection blocked closing the window.'
+}
+'Read-only inspection and connection banner: controls, colors, retry, blocking, timeout, and window close passed.'

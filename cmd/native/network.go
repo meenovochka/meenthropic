@@ -1,0 +1,288 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/miekg/dns"
+)
+
+type selection struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	conns  map[net.Conn]struct{}
+}
+
+type runtime struct {
+	stack     tunnelStack
+	resolvers []netip.Addr
+	mu        sync.Mutex
+	active    *selection
+	probeDNS  string
+	probeSeen bool
+	accepted  uint64
+	verified  time.Time
+	log       *connectionLog
+	nextConn  atomic.Uint64
+}
+
+func (r *runtime) enableLocked() {
+	if r.active == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		r.active = &selection{ctx: ctx, cancel: cancel, conns: make(map[net.Conn]struct{})}
+	}
+}
+
+func (r *runtime) lock() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s := r.active; s != nil {
+		r.active = nil
+		s.cancel()
+		for c := range s.conns {
+			_ = c.Close()
+		}
+	}
+}
+
+func (r *runtime) current() *selection {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active
+}
+
+func (r *runtime) track(s *selection, c net.Conn) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != s {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (r *runtime) remove(s *selection, c net.Conn) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(s.conns, c)
+}
+
+func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodConnect {
+		http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
+		return
+	}
+	id := r.nextConn.Add(1)
+	started := time.Now()
+	event := connectionEvent{Event: "connect", Connection: id, Route: "wireguard"}
+	reject := func(status int, result, message string) {
+		event.Status, event.Result = status, result
+		event.ElapsedMS = time.Since(started).Milliseconds()
+		r.log.write(event)
+		http.Error(w, message, status)
+	}
+	target := req.RequestURI
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || port != "443" || host == "" || strings.ContainsAny(host, "/\\% \t\r\n") ||
+		strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		reject(http.StatusBadRequest, "invalid_destination", "invalid tunnel destination")
+		return
+	}
+	event.Target = logDestination(host, port)
+	s := r.current()
+	if s == nil {
+		reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+	upstream, err := r.stack.DialContext(ctx, "tcp", target)
+	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
+	cancel()
+	if err != nil {
+		if s.ctx.Err() != nil {
+			reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
+		} else if timedOut {
+			reject(http.StatusBadGateway, "dial_timeout", "WireGuard destination unavailable")
+		} else {
+			reject(http.StatusBadGateway, "dial_failed", "WireGuard destination unavailable")
+		}
+		return
+	}
+	defer upstream.Close()
+	if !r.track(s, upstream) {
+		reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
+		return
+	}
+	defer r.remove(s, upstream)
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		reject(http.StatusInternalServerError, "proxy_unavailable", "proxy connection unavailable")
+		return
+	}
+	client, buffered, err := hijacker.Hijack()
+	if err != nil {
+		event.Result = "client_disconnected"
+		r.log.write(event)
+		return
+	}
+	defer client.Close()
+	if !r.track(s, client) {
+		event.Result = "locked"
+		r.log.write(event)
+		return
+	}
+	defer r.remove(s, client)
+	_ = client.SetDeadline(time.Time{})
+	_ = upstream.SetDeadline(time.Time{})
+	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || buffered.Flush() != nil {
+		event.Result = "client_disconnected"
+		r.log.write(event)
+		return
+	}
+	r.mu.Lock()
+	r.accepted++
+	r.mu.Unlock()
+	event.Status, event.Result = http.StatusOK, "established"
+	event.ElapsedMS = time.Since(started).Milliseconds()
+	r.log.write(event)
+	tunneledAt := time.Now()
+	done := make(chan int64, 1)
+	go func() {
+		done <- copyHalf(upstream, buffered.Reader, client)
+	}()
+	fromPeer := copyHalf(client, upstream, upstream)
+	toPeer := <-done
+	event.Event, event.Status, event.Result = "disconnect", 0, "closed"
+	if s.ctx.Err() != nil {
+		event.Result = "locked"
+	}
+	event.ElapsedMS, event.ToPeer, event.FromPeer = time.Since(tunneledAt).Milliseconds(), toPeer, fromPeer
+	r.log.write(event)
+}
+
+func logDestination(host, port string) string {
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		return net.JoinHostPort(ip.String(), port)
+	}
+	if validPeerHostname(host) {
+		return net.JoinHostPort(strings.ToLower(host), port)
+	}
+	return ""
+}
+
+func copyHalf(destination net.Conn, source io.Reader, sourceConn net.Conn) int64 {
+	count, err := io.Copy(destination, source)
+	if halfCloser, ok := destination.(interface{ CloseWrite() error }); ok && err == nil {
+		_ = halfCloser.CloseWrite()
+		return count
+	}
+	_ = destination.Close()
+	_ = sourceConn.Close()
+	return count
+}
+
+func (r *runtime) exchange(req *dns.Msg) (*dns.Msg, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	for index, resolver := range r.resolvers {
+		attempt, end := context.WithTimeout(ctx, 3*time.Second)
+		addr := netip.AddrPortFrom(resolver, 53)
+		response, err := r.query(attempt, req, addr, false)
+		if err == nil && response.Truncated {
+			response, err = r.query(attempt, req, addr, true)
+		}
+		end()
+		if err == nil && (response.Rcode != dns.RcodeServerFailure || index == len(r.resolvers)-1) {
+			return response, nil
+		}
+	}
+	return nil, errors.New("tunneled DNS did not respond")
+}
+
+func (r *runtime) query(ctx context.Context, req *dns.Msg, resolver netip.AddrPort, tcp bool) (*dns.Msg, error) {
+	var upstream net.Conn
+	var err error
+	if tcp {
+		upstream, err = r.stack.DialContext(ctx, "tcp", resolver.String())
+	} else {
+		upstream, err = r.stack.DialUDPAddrPort(netip.AddrPort{}, resolver)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer upstream.Close()
+	method := "udp"
+	if tcp {
+		method = "tcp"
+	}
+	client := &dns.Client{Net: method, Timeout: 3 * time.Second, UDPSize: 1232}
+	response, _, err := client.ExchangeWithConnContext(ctx, req, &dns.Conn{Conn: upstream, UDPSize: 1232})
+	if err != nil {
+		return nil, err
+	}
+	if !response.Response || len(response.Question) != 1 || !strings.EqualFold(response.Question[0].Name, req.Question[0].Name) ||
+		response.Question[0].Qtype != req.Question[0].Qtype || response.Question[0].Qclass != req.Question[0].Qclass {
+		return nil, errors.New("resolver replied to a different question")
+	}
+	return response, nil
+}
+
+func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
+	failed := new(dns.Msg)
+	if req.Opcode != dns.OpcodeQuery || req.Response || len(req.Question) != 1 ||
+		req.Question[0].Qclass != dns.ClassINET || req.Question[0].Qtype == dns.TypeAXFR || req.Question[0].Qtype == dns.TypeIXFR {
+		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeRefused))
+		return
+	}
+	name := strings.ToLower(req.Question[0].Name)
+	answer, err := r.exchange(req)
+	if err != nil {
+		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
+		return
+	}
+	if answer.Rcode == dns.RcodeSuccess || answer.Rcode == dns.RcodeNameError {
+		r.mu.Lock()
+		if name == r.probeDNS {
+			r.probeSeen = true
+		}
+		r.mu.Unlock()
+	}
+	if w.LocalAddr().Network() == "udp" {
+		size := dns.MinMsgSize
+		if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > size {
+			size = min(int(opt.UDPSize()), 1232)
+		}
+		answer.Truncate(size)
+	}
+	_ = w.WriteMsg(answer)
+}
+
+func (r *runtime) checkHTTPS(ctx context.Context) (int, error) {
+	transport := &http.Transport{
+		DialContext: r.stack.DialContext, ForceAttemptHTTP2: true,
+		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 6 * time.Second,
+	}
+	defer transport.CloseIdleConnections()
+	client := http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://claude.ai/", nil)
+	if err != nil {
+		return 0, err
+	}
+	response, err := client.Do(req)
+	if err != nil {
+		return 0, errors.New("HTTPS over WireGuard unavailable")
+	}
+	defer response.Body.Close()
+	return response.StatusCode, nil
+}

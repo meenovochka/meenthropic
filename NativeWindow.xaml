@@ -1,0 +1,352 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="meenthropic" Width="966" Height="700" MinWidth="680" MinHeight="480"
+        Background="#111513" Foreground="#E9EEE9" FontFamily="Segoe UI" FontSize="14"
+        WindowStartupLocation="CenterScreen" UseLayoutRounding="True">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Text" Color="#E9EEE9"/>
+    <SolidColorBrush x:Key="Muted" Color="#A5B2A9"/>
+    <SolidColorBrush x:Key="Line" Color="#303A34"/>
+    <SolidColorBrush x:Key="Accent" Color="#B9E8C9"/>
+    <SolidColorBrush x:Key="ReadyColor" Color="#A5E3B6"/>
+    <SolidColorBrush x:Key="BusyColor" Color="#FFCF9A"/>
+    <SolidColorBrush x:Key="ErrorColor" Color="#F5B0AC"/>
+
+    <Geometry x:Key="ShieldIcon">M12,22 C12,22 4,18 4,11 L4,5 12,2 20,5 20,11 C20,18 12,22 12,22 Z M8.7,11.8 L11,14.2 15.6,9.5</Geometry>
+    <Geometry x:Key="NetworkIcon">M3,3 H10 V10 H3 Z M14,14 H21 V21 H14 Z M6.5,10 V17.5 H14 M10,6.5 H17.5 V14</Geometry>
+    <Geometry x:Key="GlobeIcon">M21,12 A9,9 0 1 1 3,12 A9,9 0 1 1 21,12 M3,12 H21 M12,3 C6,8 6,16 12,21 C18,16 18,8 12,3</Geometry>
+    <Geometry x:Key="LockIcon">M5,10 H19 V21 H5 Z M8,10 V7 A4,4 0 0 1 16,7 V10 M12,14 V17</Geometry>
+    <Geometry x:Key="FileIcon">M6,3 H14 L19,8 V21 H6 Z M14,3 V8 H19 M9,12 H16 M9,16 H16</Geometry>
+    <Geometry x:Key="BanIcon">M21,12 A9,9 0 1 1 3,12 A9,9 0 1 1 21,12 M6,6 L18,18</Geometry>
+    <Geometry x:Key="ClaudeIcon">F1 m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z</Geometry>
+    <Geometry x:Key="AlertIcon">M12,3 L22,20 H2 Z M12,9 V13 M12,16 V17</Geometry>
+
+    <Style x:Key="Caption" TargetType="TextBlock">
+      <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style x:Key="SectionTitle" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="16"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Foreground" Value="{StaticResource Text}"/>
+    </Style>
+    <Style x:Key="Panel" TargetType="Border">
+      <Setter Property="Background" Value="#191F1C"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="CornerRadius" Value="12"/>
+      <Setter Property="Padding" Value="16"/>
+    </Style>
+    <Style x:Key="IconTile" TargetType="ContentControl">
+      <Setter Property="Width" Value="32"/>
+      <Setter Property="Height" Value="32"/>
+      <Setter Property="Background" Value="#202923"/>
+      <Setter Property="BorderBrush" Value="#35443A"/>
+      <Setter Property="Foreground" Value="#A9BCB0"/>
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="IsHitTestVisible" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ContentControl">
+            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="8">
+              <Path Data="{TemplateBinding Content}" Stroke="{TemplateBinding Foreground}" StrokeThickness="1.5"
+                    StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    Stretch="Uniform" Margin="7"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="StatusRow" TargetType="Border">
+      <Setter Property="BorderBrush" Value="#2C352F"/>
+      <Setter Property="BorderThickness" Value="0,1,0,0"/>
+      <Setter Property="MinHeight" Value="48"/>
+      <Setter Property="Padding" Value="0,7"/>
+    </Style>
+    <Style x:Key="StatusValue" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextAlignment" Value="Right"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+      <Setter Property="MaxWidth" Value="154"/>
+      <Setter Property="Margin" Value="12,0,0,0"/>
+      <Style.Triggers>
+        <Trigger Property="Tag" Value="Ready"><Setter Property="Foreground" Value="{StaticResource ReadyColor}"/></Trigger>
+        <Trigger Property="Tag" Value="Busy"><Setter Property="Foreground" Value="{StaticResource BusyColor}"/></Trigger>
+        <Trigger Property="Tag" Value="Error"><Setter Property="Foreground" Value="{StaticResource ErrorColor}"/></Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#242D27"/>
+      <Setter Property="BorderBrush" Value="#39463E"/>
+      <Setter Property="Foreground" Value="{StaticResource Text}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Padding" Value="12,8"/>
+      <Setter Property="MinHeight" Value="36"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="1" CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="#B4C7B9"/></Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="White"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Opacity" Value="0.74"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Surface" Property="Opacity" Value="0.48"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="QuietButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style x:Key="PrimaryButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Background" Value="{StaticResource Accent}"/>
+      <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+      <Setter Property="Foreground" Value="#163323"/>
+      <Setter Property="MinHeight" Value="40"/>
+      <Setter Property="Padding" Value="16,8"/>
+    </Style>
+    <Style x:Key="DangerButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+      <Setter Property="Foreground" Value="{StaticResource ErrorColor}"/>
+      <Setter Property="BorderBrush" Value="#744743"/>
+      <Setter Property="Background" Value="#302220"/>
+    </Style>
+    <ControlTemplate x:Key="ScrollbarPage" TargetType="RepeatButton">
+      <Border Background="Transparent"/>
+    </ControlTemplate>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="12"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Track x:Name="PART_Track" Margin="2,3" IsDirectionReversed="True"
+                   Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                   ViewportSize="{TemplateBinding ViewportSize}" Orientation="{TemplateBinding Orientation}"
+                   Value="{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+              <Track.DecreaseRepeatButton>
+                <RepeatButton Command="{x:Static ScrollBar.PageUpCommand}" Template="{StaticResource ScrollbarPage}" Focusable="False"/>
+              </Track.DecreaseRepeatButton>
+              <Track.Thumb>
+                <Thumb MinHeight="24">
+                  <Thumb.Template>
+                    <ControlTemplate TargetType="Thumb">
+                      <Border x:Name="Handle" Background="#46574D" CornerRadius="4"/>
+                      <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Handle" Property="Background" Value="#718477"/></Trigger>
+                        <Trigger Property="IsDragging" Value="True"><Setter TargetName="Handle" Property="Background" Value="#91A599"/></Trigger>
+                      </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                  </Thumb.Template>
+                </Thumb>
+              </Track.Thumb>
+              <Track.IncreaseRepeatButton>
+                <RepeatButton Command="{x:Static ScrollBar.PageDownCommand}" Template="{StaticResource ScrollbarPage}" Focusable="False"/>
+              </Track.IncreaseRepeatButton>
+            </Track>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <LinearGradientBrush x:Key="IdleGradient" StartPoint="0,0" EndPoint="1,0.65">
+      <GradientStop Color="#20372A" Offset="0"/>
+      <GradientStop Color="#1B2921" Offset="0.68"/>
+      <GradientStop Color="#1A241E" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="ReadyGradient" StartPoint="0,0" EndPoint="1,0.65">
+      <GradientStop Color="#245437" Offset="0"/>
+      <GradientStop Color="#20422E" Offset="0.68"/>
+      <GradientStop Color="#1D3327" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="BusyGradient" StartPoint="0,0" EndPoint="1,0.65">
+      <GradientStop Color="#53381E" Offset="0"/>
+      <GradientStop Color="#3B2A1C" Offset="0.68"/>
+      <GradientStop Color="#2D221B" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="ErrorGradient" StartPoint="0,0" EndPoint="1,0.65">
+      <GradientStop Color="#532C2B" Offset="0"/>
+      <GradientStop Color="#402522" Offset="0.68"/>
+      <GradientStop Color="#2E201F" Offset="1"/>
+    </LinearGradientBrush>
+    <Style x:Key="Banner" TargetType="Border" BasedOn="{StaticResource Panel}">
+      <Setter Property="Padding" Value="20"/>
+      <Setter Property="CornerRadius" Value="14"/>
+      <Setter Property="Background" Value="{StaticResource IdleGradient}"/>
+      <Setter Property="BorderBrush" Value="#3A5545"/>
+      <Style.Triggers>
+        <Trigger Property="Tag" Value="Ready">
+          <Setter Property="Background" Value="{StaticResource ReadyGradient}"/>
+          <Setter Property="BorderBrush" Value="#4C805C"/>
+        </Trigger>
+        <Trigger Property="Tag" Value="Busy">
+          <Setter Property="Background" Value="{StaticResource BusyGradient}"/>
+          <Setter Property="BorderBrush" Value="#785A3E"/>
+        </Trigger>
+        <Trigger Property="Tag" Value="Error">
+          <Setter Property="Background" Value="{StaticResource ErrorGradient}"/>
+          <Setter Property="BorderBrush" Value="#824743"/>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+    <Style x:Key="BannerLabel" TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+      <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Style.Triggers>
+        <Trigger Property="Tag" Value="Ready"><Setter Property="Foreground" Value="{StaticResource ReadyColor}"/></Trigger>
+        <Trigger Property="Tag" Value="Busy"><Setter Property="Foreground" Value="{StaticResource BusyColor}"/></Trigger>
+        <Trigger Property="Tag" Value="Error"><Setter Property="Foreground" Value="{StaticResource ErrorColor}"/></Trigger>
+      </Style.Triggers>
+    </Style>
+  </Window.Resources>
+
+  <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="28,22,28,20">
+      <DockPanel Margin="0,0,0,20">
+        <Button x:Name="LockButton" DockPanel.Dock="Right" Style="{StaticResource DangerButton}"
+                Content="Заблокировать сеть Claude" VerticalAlignment="Center" Margin="16,0,0,0"/>
+        <DockPanel>
+          <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource ShieldIcon}"
+                          Width="44" Height="44" Margin="0,0,12,0" Background="#24372C" BorderBrush="#3C5947"
+                          Foreground="{StaticResource Accent}"/>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="meenthropic" FontSize="24" FontWeight="SemiBold"/>
+            <TextBlock Text="Лаунчер Claude Desktop" Style="{StaticResource Caption}"/>
+          </StackPanel>
+        </DockPanel>
+      </DockPanel>
+
+      <Border x:Name="ConnectionBanner" Style="{StaticResource Banner}" Margin="0,0,0,16">
+        <DockPanel>
+          <Grid DockPanel.Dock="Right" Margin="16,0,0,0" VerticalAlignment="Center">
+            <Button x:Name="Connect" Style="{StaticResource PrimaryButton}" Content="Подготовить подключение"/>
+            <Button x:Name="Launch" Style="{StaticResource PrimaryButton}" Content="Запустить Claude" Visibility="Collapsed"/>
+          </Grid>
+          <DockPanel>
+            <ContentControl x:Name="BannerIcon" DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource ShieldIcon}"
+                            Width="52" Height="52" VerticalAlignment="Center" Margin="0,0,14,0"
+                            Background="#201C1817" BorderBrush="#55FFFFFF" Foreground="{Binding ElementName=BannerLabel, Path=Foreground}"/>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock x:Name="BannerLabel" Style="{StaticResource BannerLabel}"
+                         Tag="{Binding ElementName=ConnectionBanner, Path=Tag}" Text="WireGuard"/>
+              <TextBlock x:Name="BannerTitle" Text="Выберите профиль WireGuard" AutomationProperties.LiveSetting="Polite"
+                         FontSize="23" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,4"/>
+              <TextBlock x:Name="BannerDescription" Style="{StaticResource Caption}" Foreground="#CBD6CD"
+                         Text="Для подключения нужен профиль .conf." TextWrapping="Wrap"/>
+            </StackPanel>
+          </DockPanel>
+        </DockPanel>
+      </Border>
+
+      <Grid Margin="0,0,0,16">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="1.04*"/>
+          <ColumnDefinition Width="16"/>
+          <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+
+        <Border Style="{StaticResource Panel}">
+          <StackPanel>
+            <TextBlock Text="Состояние защиты" Style="{StaticResource SectionTitle}" Margin="0,0,0,8"/>
+            <Border Style="{StaticResource StatusRow}" BorderThickness="0">
+              <DockPanel>
+                <TextBlock x:Name="GuardStatus" DockPanel.Dock="Right" Style="{StaticResource StatusValue}"/>
+                <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource ShieldIcon}" Margin="0,0,10,0"/>
+                <TextBlock Text="Защита Windows" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              </DockPanel>
+            </Border>
+            <Border Style="{StaticResource StatusRow}">
+              <DockPanel>
+                <TextBlock x:Name="DnsStatus" DockPanel.Dock="Right" Style="{StaticResource StatusValue}"/>
+                <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource GlobeIcon}" Margin="0,0,10,0"/>
+                <TextBlock Text="Системный DNS" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              </DockPanel>
+            </Border>
+            <Border Style="{StaticResource StatusRow}">
+              <DockPanel>
+                <TextBlock x:Name="HttpsStatus" DockPanel.Dock="Right" Style="{StaticResource StatusValue}"/>
+                <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource LockIcon}" Margin="0,0,10,0"/>
+                <TextBlock Text="HTTPS через WireGuard" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              </DockPanel>
+            </Border>
+            <Border Style="{StaticResource StatusRow}" Padding="0,7,0,0" MinHeight="40">
+              <DockPanel>
+                <TextBlock x:Name="ProxyStatus" DockPanel.Dock="Right" Style="{StaticResource StatusValue}"/>
+                <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource NetworkIcon}" Margin="0,0,10,0"/>
+                <TextBlock Text="Прокси для Claude" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              </DockPanel>
+            </Border>
+          </StackPanel>
+        </Border>
+
+        <Border Grid.Column="2" Style="{StaticResource Panel}">
+          <StackPanel>
+            <TextBlock Text="Подключение" Style="{StaticResource SectionTitle}" Margin="0,0,0,12"/>
+            <TextBlock Text="Профиль WireGuard (.conf)" Style="{StaticResource Caption}" Margin="0,0,0,6"/>
+            <Border Background="#131A16" BorderBrush="#3A463D" BorderThickness="1" CornerRadius="8">
+              <DockPanel Margin="8,3,3,3">
+                <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource FileIcon}"
+                                Width="28" Height="28" VerticalAlignment="Center" Margin="0,0,4,0"
+                                Background="Transparent" BorderBrush="Transparent"/>
+                <Button x:Name="Browse" DockPanel.Dock="Right" Content="Обзор" Style="{StaticResource QuietButton}"
+                        MinHeight="34" Padding="10,4" Foreground="{StaticResource Accent}"/>
+                <TextBox x:Name="ProfilePath" AutomationProperties.Name="Путь к профилю WireGuard"
+                         ToolTip="{Binding RelativeSource={RelativeSource Self}, Path=Text}"
+                         Background="Transparent" Foreground="{StaticResource Text}" CaretBrush="{StaticResource Text}"
+                         BorderBrush="Transparent" BorderThickness="1" Margin="0,0,4,0" Padding="4,0"
+                         VerticalContentAlignment="Center"/>
+              </DockPanel>
+            </Border>
+            <TextBlock Text="На время защиты системный DNS идёт через туннель." TextWrapping="Wrap"
+                       Style="{StaticResource Caption}" Margin="0,14,0,0"/>
+            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
+              <TextBlock Text="Обычный трафик других приложений идёт своим маршрутом."
+                         Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+            </Border>
+            <WrapPanel Margin="0,12,0,0">
+              <Button x:Name="Probe" Content="Проверить DNS и HTTPS" Style="{StaticResource QuietButton}" Margin="0,0,8,4"/>
+              <Button x:Name="Release" Content="Завершить защиту" Style="{StaticResource QuietButton}" Margin="0,0,0,4"
+                      ToolTip="Снять правила meenthropic и восстановить обычный системный DNS"/>
+            </WrapPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
+
+      <Border Style="{StaticResource Panel}" Margin="0,0,0,12" Padding="16,12">
+        <DockPanel>
+          <Button x:Name="Terminate" DockPanel.Dock="Right" Content="Завершить Claude" Style="{StaticResource QuietButton}"
+                  Margin="16,0,0,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="ConnectStatus" DockPanel.Dock="Right" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                     MaxWidth="125" Margin="16,0,0,0" VerticalAlignment="Center"/>
+          <DockPanel>
+            <Border DockPanel.Dock="Left" Width="40" Height="40" Margin="0,0,12,0" CornerRadius="8"
+                    BorderThickness="1" Background="#302B24" BorderBrush="#504337">
+              <Path Data="{StaticResource ClaudeIcon}" Fill="#D97757" Stretch="Uniform" Margin="8"/>
+            </Border>
+            <StackPanel VerticalAlignment="Center">
+              <TextBlock Text="Claude Desktop" Style="{StaticResource SectionTitle}"/>
+              <TextBlock x:Name="ClaudeStatus" Style="{StaticResource Caption}" Text="Закрыт" TextWrapping="Wrap"/>
+            </StackPanel>
+          </DockPanel>
+        </DockPanel>
+      </Border>
+
+      <DockPanel>
+        <Button x:Name="OpenLog" DockPanel.Dock="Right" Content="Открыть журнал" Style="{StaticResource QuietButton}"
+                BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"/>
+        <Ellipse DockPanel.Dock="Left" Width="7" Height="7" Fill="{Binding ElementName=BannerLabel, Path=Foreground}"
+                 VerticalAlignment="Top" Margin="2,15,8,0"/>
+        <TextBox x:Name="Message" IsReadOnly="True" IsReadOnlyCaretVisible="True" TextWrapping="Wrap"
+                 Background="Transparent" BorderThickness="0" Padding="0" Margin="0,9,0,0"
+                 FontSize="12" Foreground="{StaticResource Muted}" CaretBrush="{StaticResource Text}"
+                 SelectionBrush="{StaticResource Accent}" SelectionOpacity="0.35"
+                 AutomationProperties.Name="Сообщение о состоянии подключения" AutomationProperties.LiveSetting="Polite"/>
+      </DockPanel>
+    </StackPanel>
+  </ScrollViewer>
+</Window>

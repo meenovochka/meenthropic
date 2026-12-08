@@ -1,0 +1,6 @@
+bin/
+obj/
+*.conf
+profile.json
+*.qcow2
+*.iso
