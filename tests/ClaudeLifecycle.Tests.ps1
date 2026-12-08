@@ -4,7 +4,9 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-lifecycle-test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temp)
-$fixtureFiles = @('owner.ps1', 'root.ps1', 'child.ps1', 'WatchClaude.ps1', 'Windows.ps1', 'job-ready', 'spawn', 'child', 'grandchild', 'observed')
+$fixtureFiles = @('owner.ps1', 'root.ps1', 'child.ps1', 'WatchClaude.ps1', 'Windows.ps1', 'Guard.ps1', 'job-ready', 'spawn', 'child', 'grandchild', 'observed', 'job-stopped', 'recovered')
+$mockBin = Join-Path $temp 'bin'
+$mockEnginePath = Join-Path $mockBin 'meenthropic-network.exe'
 $shell = Join-Path $PSHOME 'powershell.exe'
 $testProcesses = [Collections.Generic.List[Diagnostics.Process]]::new()
 
@@ -77,9 +79,24 @@ Start-Sleep -Seconds 120
     }
     if ($unrelated.HasExited) { throw 'The job terminated an unrelated process.' }
 
+    Import-MeenthropicWindows
+    $named = 'Local\meenthropic-test-job-' + [guid]::NewGuid().ToString('N')
+    $watchTarget = Start-TestProcess @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')
+    $job = [Meenthropic.ClaudeJob]::new($named)
+    try {
+        $job.Attach($watchTarget)
+        Stop-NamedClaudeJob $named
+        if (-not $watchTarget.WaitForExit(5000) -or $unrelated.HasExited) {
+            throw 'The watcher could not terminate just the named job while the launcher was still alive.'
+        }
+    } finally { $job.Dispose() }
+
     Copy-Item -LiteralPath (Join-Path $appRoot 'WatchClaude.ps1') -Destination (Join-Path $temp 'WatchClaude.ps1')
     @'
 function Get-ClaudePackage { return 'test-package' }
+function Stop-NamedClaudeJob($Name) {
+    [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'job-stopped'), $Name)
+}
 function Stop-MeenthropicClaude($Package, [switch]$IncludeCowork, [int]$SessionId) {
     if ($Package -ne 'test-package' -or -not $IncludeCowork) { throw 'Unexpected cleanup request.' }
     [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'observed'), [string]$SessionId)
@@ -104,6 +121,37 @@ function Stop-MeenthropicClaude($Package, [switch]$IncludeCowork, [int]$SessionI
             if ($armed -and [int][IO.File]::ReadAllText($observed) -ne $sessionId) { throw 'The exit watcher did not pass the launcher session.' }
         } finally { $active.Dispose(); $ready.Dispose() }
     }
+    [IO.File]::Delete((Join-Path $temp 'observed'))
+    $scriptPath = Join-Path $temp 'WatchClaude.ps1'
+    $isolatedMutex = 'Local\' + [IO.Path]::GetFileName($temp)
+    [IO.File]::WriteAllText($scriptPath, [IO.File]::ReadAllText($scriptPath).Replace('Global\meenthropic-native-session', $isolatedMutex))
+    @'
+param([string]$Action, [switch]$Recovery)
+if ($Action -ne 'Release' -or -not $Recovery -or -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'observed')) -or
+    -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'job-stopped'))) { throw 'Cleanup must precede network recovery.' }
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'recovered'), $Action)
+[pscustomobject]@{ Verified = $true; HasRules = $false }
+'@ | Set-Content -LiteralPath (Join-Path $temp 'Guard.ps1') -Encoding ASCII
+    [void][IO.Directory]::CreateDirectory($mockBin)
+    $engineCode = 'public static class MeenthropicTestEngine { public static void Main() { System.Threading.Thread.Sleep(120000); } }'
+    Add-Type -TypeDefinition $engineCode -OutputAssembly $mockEnginePath -OutputType ConsoleApplication
+    $engine = Start-Process -FilePath $mockEnginePath -WindowStyle Hidden -PassThru
+    $testProcesses.Add($engine)
+    $launcher = Start-TestProcess @('-NoProfile', '-Command', 'Start-Sleep -Seconds 120')
+    $eventName = 'Local\meenthropic-claude-' + [guid]::NewGuid().ToString('N')
+    $active = [Threading.EventWaitHandle]::new($true, 'ManualReset', $eventName)
+    $ready = [Threading.EventWaitHandle]::new($false, 'ManualReset', $eventName + '-ready')
+    try {
+        $watch = Start-TestProcess @('-NoProfile', '-File', (Quote-MeenthropicArgument $scriptPath),
+            '-LauncherPid', $launcher.Id, '-LauncherStart', $launcher.StartTime.ToUniversalTime().Ticks,
+            '-EnginePid', $engine.Id, '-EngineStart', $engine.StartTime.ToUniversalTime().Ticks, '-WatchEvent', (Quote-MeenthropicArgument $eventName))
+        if (-not $ready.WaitOne(12000)) { throw 'The recovery watcher did not start.' }
+        $engine.Kill()
+        if (-not $watch.WaitForExit(10000) -or $watch.ExitCode -ne 0 -or $launcher.HasExited -or
+            -not [IO.File]::Exists((Join-Path $temp 'recovered'))) {
+            throw 'The engine crash did not restore policy while its launcher was alive.'
+        }
+    } finally { $active.Dispose(); $ready.Dispose() }
 } finally {
     foreach ($process in $testProcesses) {
         try {
@@ -111,6 +159,10 @@ function Stop-MeenthropicClaude($Package, [switch]$IncludeCowork, [int]$SessionI
         } finally { $process.Dispose() }
     }
     foreach ($file in $fixtureFiles) { [IO.File]::Delete((Join-Path $temp $file)) }
+    if ([IO.Directory]::Exists($mockBin)) {
+        [IO.File]::Delete($mockEnginePath)
+        [IO.Directory]::Delete($mockBin)
+    }
     [IO.Directory]::Delete($temp)
 }
-'Abrupt shutdown reaped the job tree and invoked the scoped cleanup only for an active launcher.'
+'Abrupt shutdown reaped the job tree. The watcher restored test policy after stopping the clients when the backend crashed.'

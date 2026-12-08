@@ -1,0 +1,28 @@
+{
+  "packageFamily": "Claude_pzs8sxrjxfjjc",
+  "desktopRoots": {
+    "Roaming": ["Claude", "AnthropicClaude"],
+    "Local": ["Claude", "AnthropicClaude"],
+    "Package": ["LocalCache/Roaming/Claude", "LocalCache/Local/Claude", "LocalCache/Roaming/AnthropicClaude", "LocalCache/Local/AnthropicClaude", "LocalState", "RoamingState", "TempState"]
+  },
+  "desktopEntries": [
+    "claude_desktop_config.json", "developer_settings.json", "extensions-installations.json", "extensions-settings.json",
+    "Claude Extensions", "Claude Extensions Settings", "config.json", "Preferences", "Secure Preferences", "Local State",
+    "Cookies", "Cookies-journal", "Network", "Local Storage", "Session Storage", "IndexedDB", "WebStorage", "Service Worker",
+    "blob_storage", "shared_proto_db", "SharedStorage", "SharedStorage-wal", "DIPS", "DIPS-wal", "QuotaManager", "QuotaManager-journal",
+    "Preferences.bak", "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "Crashpad", "logs",
+    "Partitions", "Session Data", "databases", "File System", "Local State.bak"
+  ],
+  "desktopPattern": "^\\.user-data-(?:ids|left)\\.[A-Za-z0-9._-]+$",
+  "packageSettings": ["Settings/settings.dat", "Settings/settings.dat.LOG1", "Settings/settings.dat.LOG2"],
+  "codeEntries": [
+    ".claude.json", ".claude.json.backup", ".credentials.json", "settings.json", "settings.local.json", "CLAUDE.md",
+    "history.jsonl", "projects", "sessions", "file-history", "shell-snapshots", "stats-cache.json", "statsig", "todos", "plans",
+    "paste-cache", "download-cache", "cache", "debug", "telemetry", "backups", "plugins", "agents", "commands", "skills",
+    "hooks", "mcp-needs-auth-cache.json", "ide", "tasks", "session-env", "usage-data", "transcripts"
+  ],
+  "codePattern": "^\\.claude\\.json\\.(?:backup|corrupted)\\.[0-9]+$",
+  "customCodeMarkers": [".claude.json", ".credentials.json"],
+  "preserveNames": [".git", ".hg", ".svn", "worktrees", "coworkvm", "local-agent-mode-sessions", "meenthropic", "WireGuard", "profile.json"],
+  "preserveExtensions": [".conf", ".ovpn", ".wg", ".vhd", ".vhdx", ".qcow2"]
+}

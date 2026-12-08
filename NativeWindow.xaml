@@ -339,6 +339,8 @@
       <DockPanel>
         <Button x:Name="OpenLog" DockPanel.Dock="Right" Content="Открыть журнал" Style="{StaticResource QuietButton}"
                 BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"/>
+        <Button x:Name="CleanReset" DockPanel.Dock="Right" Content="Очистить данные Claude" Style="{StaticResource QuietButton}"
+                BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"/>
         <Ellipse DockPanel.Dock="Left" Width="7" Height="7" Fill="{Binding ElementName=BannerLabel, Path=Foreground}"
                  VerticalAlignment="Top" Margin="2,15,8,0"/>
         <TextBox x:Name="Message" IsReadOnly="True" IsReadOnlyCaretVisible="True" TextWrapping="Wrap"

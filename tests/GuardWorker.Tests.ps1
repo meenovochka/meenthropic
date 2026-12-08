@@ -61,3 +61,52 @@ Start-Sleep -Seconds 120
     [IO.Directory]::Delete($temp)
 }
 'Guard worker result, timeout and mutex release passed.'
+
+$isolatedGuard = 'Local\' + [IO.Path]::GetFileName($temp) + '-release'
+foreach ($name in 'Get-OwnedFirewall', 'Get-OwnedDns', 'Remove-OwnedDns', 'Get-GuardSnapshot', 'Invoke-Guard') {
+    $definition = $guardScript.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([ScriptBlock]::Create($definition.Extent.Text.Replace('Global\meenthropic-native-guard', $isolatedGuard)))
+}
+$group = 'test-owned'
+$prefix = 'meenthropic-native-v1-'
+$marker = 'meenthropic-nrpt-loopback-v1'
+$script:firewall = @(
+    [pscustomobject]@{ Group = $group; Name = $prefix + 'owned' },
+    [pscustomobject]@{ Group = 'foreign'; Name = $prefix + 'foreign' },
+    [pscustomobject]@{ Group = $group; Name = 'foreign' }
+)
+$script:dns = @(
+    [pscustomobject]@{ DisplayName = $marker; Comment = $marker; Name = 'owned' },
+    [pscustomobject]@{ DisplayName = $marker; Comment = 'foreign'; Name = 'foreign' }
+)
+$script:flushes = 0
+$script:fixtureClient = $true
+function Test-ClaudeRunning { return $script:fixtureClient }
+function Get-ClaudePackage { throw 'No client in fixture' }
+function Get-NetFirewallRule($PolicyStore) { $script:firewall }
+function Get-DnsClientNrptRule { $script:dns }
+function Remove-NetFirewallRule($InputObject, [switch]$Confirm) {
+    $script:firewall = @($script:firewall | Where-Object Name -ne $InputObject.Name)
+}
+function Remove-DnsClientNrptRule($Name, [switch]$Force, [switch]$Confirm) {
+    if (-not $Force) { throw 'The worker cannot prompt for confirmation.' }
+    $script:dns = @($script:dns | Where-Object Name -ne $Name)
+}
+function Clear-DnsClientCache { $script:flushes++ }
+$Action = 'Release'
+$Recovery = $true
+$blocked = $false
+try { Invoke-Guard | Out-Null } catch { $blocked = $true }
+if (-not $blocked -or $script:firewall.Count -ne 3 -or $script:dns.Count -ne 2) {
+    throw 'Recovery lifted rules with a client still running.'
+}
+$script:fixtureClient = $false
+$released = Invoke-Guard
+$again = Invoke-Guard
+if ($released.HasRules -or $again.HasRules -or $script:firewall.Count -ne 2 -or $script:dns.Count -ne 1 -or $script:flushes -ne 1) {
+    throw 'Recovery did not preserve foreign rules or was not idempotent.'
+}
+'Guard recovery waited for the clients and removed only its own DNS and firewall rules.'

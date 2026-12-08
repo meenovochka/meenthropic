@@ -3,13 +3,14 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 . (Join-Path $PSScriptRoot 'Windows.ps1')
 . (Join-Path $PSScriptRoot 'LocalApi.ps1')
+. (Join-Path $PSScriptRoot 'CleanReset.ps1')
 
 $reader = [Xml.XmlReader]::Create((Join-Path $PSScriptRoot 'NativeWindow.xaml'))
 try { $window = [Windows.Markup.XamlReader]::Load($reader) } finally { $reader.Dispose() }
 $ui = @{}
 foreach ($name in @('LockButton', 'Browse', 'ProfilePath', 'Connect', 'Release', 'GuardStatus', 'DnsStatus',
     'HttpsStatus', 'ClaudeStatus', 'ProxyStatus', 'ConnectStatus', 'Message', 'Probe', 'Launch', 'Terminate', 'OpenLog',
-    'ConnectionBanner', 'BannerTitle', 'BannerDescription', 'BannerIcon')) {
+    'ConnectionBanner', 'BannerTitle', 'BannerDescription', 'BannerIcon', 'CleanReset')) {
     $ui[$name] = $window.FindName($name)
 }
 
@@ -35,6 +36,8 @@ $script:claudeJob = $null
 $script:claudeWatchName = ''
 $script:claudeWatchActive = $null
 $script:claudeWatchReady = $null
+$script:claudeWatchEngine = $null
+$script:recoveringNetwork = $null
 try { $script:claudePackage = Get-ClaudePackage } catch { }
 
 if (Test-Path -LiteralPath $configPath -PathType Leaf) {
@@ -46,7 +49,7 @@ if (Test-Path -LiteralPath $configPath -PathType Leaf) {
 
 function Update-View {
     $changingPolicy = $script:policy -and $script:policy.Action -ne 'Inspect'
-    $busy = $script:startingConnection -or $changingPolicy -or $null -ne $script:stopJob
+    $busy = $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or $null -ne $script:stopJob
     $running = $null -ne $script:engine
     $armed = $script:guard -and $script:guard.Armed
     $active = $script:status -and $script:status.Unlocked
@@ -75,8 +78,9 @@ function Update-View {
         if ($active) { 'Claude запущен' } else { 'Возобновить Claude' }
     } else { 'Запустить Claude' }
     $ui.Terminate.IsEnabled = -not $busy -and $claudeState.CanStop
+    $ui.CleanReset.IsEnabled = -not $busy
 
-    $tone, $title, $description = if ($changingPolicy -and $script:policy.Action -eq 'Release') {
+    $tone, $title, $description = if ($script:recoveringNetwork -or ($changingPolicy -and $script:policy.Action -eq 'Release')) {
         'Busy', 'Завершаем защиту', 'Windows восстанавливает обычный системный DNS.'
     } elseif ($checking -and -not $blocked) {
         'Busy', 'Проверяем подключение', 'Запуск Claude станет доступен после проверки DNS и HTTPS.'
@@ -157,6 +161,9 @@ function Start-Engine([string]$Profile) {
 
 function Stop-Engine {
     if ($script:engine) {
+        if ($script:claudeWatchReady -and $script:claudeWatchReady.WaitOne(0)) {
+            $script:recoveringNetwork = [DateTime]::UtcNow
+        }
         $process = $script:engine.Process
         try {
             if (-not $process.HasExited) {
@@ -200,13 +207,18 @@ function Invoke-Policy([string]$Action) {
         (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'Guard.ps1')), '-Action', $Action, '-Result',
         (Quote-MeenthropicArgument $resultPath))
     if ($Action -eq 'Arm') {
-        if (-not $script:claudeWatchActive) {
+        if ($script:claudeWatchEngine -ne $script:engine) {
+            if ($script:claudeWatchActive) { $script:claudeWatchActive.Dispose(); $script:claudeWatchReady.Dispose() }
             $script:claudeWatchName = 'Local\meenthropic-claude-' + [guid]::NewGuid().ToString('N')
             $script:claudeWatchActive = [Threading.EventWaitHandle]::new($false, 'ManualReset', $script:claudeWatchName)
             $script:claudeWatchReady = [Threading.EventWaitHandle]::new($false, 'ManualReset', $script:claudeWatchName + '-ready')
+            $script:claudeWatchEngine = $script:engine
         }
         $options += @('-LauncherPid', $PID, '-LauncherStart', [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks,
+            '-EnginePid', $script:engine.Process.Id, '-EngineStart', $script:engine.Process.StartTime.ToUniversalTime().Ticks,
             '-ClaudeWatchEvent', (Quote-MeenthropicArgument $script:claudeWatchName))
+    } elseif ($Action -eq 'Release' -and $script:claudeWatchName) {
+        $options += @('-ClaudeWatchEvent', (Quote-MeenthropicArgument $script:claudeWatchName))
     }
     $shellPath = Join-Path $PSHOME 'powershell.exe'
     $process = if ($Action -eq 'Inspect') {
@@ -254,12 +266,14 @@ function Read-Policy {
             Start-Probe
         } elseif ($job.Action -eq 'Release') {
             if ($script:guard.HasRules) { throw 'Остались правила meenthropic. Восстановление не подтверждено.' }
-            Stop-Engine
             if ($script:claudeWatchActive) { [void]$script:claudeWatchActive.Reset() }
+            Stop-Engine
             $script:connectionFailed = $false
             $ui.Message.Text = 'Защита завершена, системная политика DNS восстановлена.'
         } elseif ($script:guard.HasRules) {
             $ui.Message.Text = 'Найдены правила предыдущего сеанса. Подготовьте подключение или завершите защиту.'
+        } elseif ($script:connectionFailed -and -not $script:engine) {
+            $ui.Message.Text = 'Сетевое ядро остановлено. DNS и правила Windows восстановлены.'
         }
     } catch {
         if ($job.Action -eq 'Arm' -and (-not $script:guard -or -not $script:guard.HasRules)) { Stop-Engine }
@@ -331,7 +345,7 @@ function Stop-ClaudeJob {
 function Start-ManagedClaude($Package) {
     Import-MeenthropicWindows
     Stop-ClaudeJob
-    $script:claudeJob = [Meenthropic.ClaudeJob]::new()
+    $script:claudeJob = [Meenthropic.ClaudeJob]::new($script:claudeWatchName + '-job')
     $tree = @()
     $root = $null
     $confirmed = $false
@@ -440,10 +454,50 @@ $ui.OpenLog.Add_Click({
         Start-Process -FilePath (Join-Path $env:windir 'explorer.exe') -ArgumentList (Quote-MeenthropicArgument $logDirectory)
     } catch { $ui.Message.Text = $_.Exception.Message }
 })
+$ui.CleanReset.Add_Click({
+    try {
+        $inputs = @{
+            HomePath = $env:USERPROFILE; LocalPath = $env:LOCALAPPDATA; RoamingPath = $env:APPDATA
+            CustomPaths = @(foreach ($scope in 'Process', 'User', 'Machine') { [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', $scope) })
+            Preserve = @($PSScriptRoot, $configDir, $ui.ProfilePath.Text)
+        }
+        $plan = Get-CleanResetPlan @inputs
+        if (-not $plan.Items.Count -and -not $plan.Skipped.Count) {
+            $ui.Message.Text = 'Локальные данные Claude для очистки не найдены.'
+            return
+        }
+        if (-not (Confirm-CleanReset $window $plan)) { return }
+        if (-not $plan.Items.Count) { return }
+        $package = $null
+        try { $package = Get-ClaudePackage } catch { }
+        if ($script:engine) { Lock-Client }
+        Stop-CleanResetClients $package
+        Stop-ClaudeJob
+        $cowork = Get-OwnedCoworkService $package
+        if ($cowork -and $cowork.Status -ne 'Stopped') {
+            Invoke-ClaudeTermination
+            if (-not $script:stopJob.Process.WaitForExit(20000)) { throw 'Windows ещё завершает службу Claude. Повторите очистку после её остановки.' }
+            Read-ClaudeTermination
+        }
+        Assert-CleanResetClientsStopped $package
+        $afterStop = Get-CleanResetPlan @inputs
+        if (@($afterStop.Targets | Where-Object { $plan.Targets -notcontains $_ }).Count) {
+            throw 'После завершения Claude появились новые данные. Повторите сканирование и подтвердите обновлённый список.'
+        }
+        $result = Invoke-CleanReset $afterStop
+        $after = Get-CleanResetPlan @inputs
+        $remaining = @($result.Failed + $result.Remaining + $after.Targets.ToArray() | Sort-Object -Unique)
+        $ui.Message.Text = if ($remaining.Count) {
+            'Очистка неполная. Остались пути: ' + ($remaining -join ', ')
+        } else { "Удалено объектов: $($result.Removed). Пропущено путей: $($after.Skipped.Count)." }
+    } catch { $ui.Message.Text = $_.Exception.Message }
+    finally { Update-View }
+})
 $ui.Release.Add_Click({
     try {
         if (Test-ClaudeRunning) { throw 'Полностью завершите Claude, включая значок в трее.' }
         try { Lock-Client } catch { $ui.Message.Text = $_.Exception.Message }
+        Stop-ClaudeJob
         Invoke-Policy Release
     } catch { $script:connectionFailed = $true; $ui.Message.Text = $_.Exception.Message; Update-View }
 })
@@ -483,9 +537,11 @@ $timer.Add_Tick({
     Read-ClaudeTermination
     if ($script:engine) {
         if ($script:engine.Process.HasExited) {
+            Stop-ClaudeJob
             Stop-Engine
             $script:connectionFailed = $true
-            $ui.Message.Text = 'Сетевое ядро остановлено. Закройте Claude и завершите защиту, чтобы вернуть обычный DNS.'
+            $ui.Message.Text = if ($script:recoveringNetwork) { 'Сетевое ядро остановлено. Восстанавливаем DNS и правила Windows.' }
+                else { 'Сетевое ядро остановлено. Проверьте состояние сетевой защиты.' }
         } else {
             try { $script:status = Invoke-LocalApi $script:engine }
             catch {
@@ -498,6 +554,13 @@ $timer.Add_Tick({
             }
             if ($script:guard -and $script:guard.Armed -and -not $script:policy -and -not $script:probe -and
                 ([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -ge 35) { Start-Probe }
+        }
+    }
+    if ($script:recoveringNetwork -and (-not $script:claudeWatchReady.WaitOne(0) -or
+            [DateTime]::UtcNow - $script:recoveringNetwork -ge [TimeSpan]::FromSeconds(70))) {
+        $script:recoveringNetwork = $null
+        if (-not $script:policy) {
+            try { Invoke-Policy Inspect } catch { $ui.Message.Text = $_.Exception.Message }
         }
     }
     Update-View

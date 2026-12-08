@@ -51,8 +51,12 @@ namespace Meenthropic {
             public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
         }
 
-        [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", SetLastError = true)]
-        private static extern SafeFileHandle CreateJobObject(IntPtr attributes, IntPtr name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, ref ExtendedLimits limits, uint size);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -60,8 +64,10 @@ namespace Meenthropic {
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool IsProcessInJob(IntPtr process, SafeFileHandle job, out bool member);
 
-        public ClaudeJob() {
-            job = CreateJobObject(IntPtr.Zero, IntPtr.Zero);
+        public ClaudeJob() : this(null) {}
+
+        public ClaudeJob(string name) {
+            job = CreateJobObject(IntPtr.Zero, name);
             if (job.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
             var limits = new ExtendedLimits();
             limits.Basic.Flags = KillOnClose;
@@ -80,6 +86,18 @@ namespace Meenthropic {
         }
 
         public void Dispose() { job.Dispose(); }
+
+        public static void Terminate(string name) {
+            const uint jobTerminate = 0x0008;
+            using (var handle = OpenJobObject(jobTerminate, false, name)) {
+                if (handle.IsInvalid) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 2) return;
+                    throw new Win32Exception(error);
+                }
+                if (!TerminateJobObject(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
     }
 
     public static class NativeWindows {
@@ -118,6 +136,11 @@ namespace Meenthropic {
 
 function Test-ClaudeRunning {
     return $null -ne (Get-Process -Name 'Claude' -ErrorAction SilentlyContinue | Select-Object -First 1)
+}
+
+function Stop-NamedClaudeJob([string]$Name) {
+    Import-MeenthropicWindows
+    [Meenthropic.ClaudeJob]::Terminate($Name)
 }
 
 function Get-ClaudeDesktopProcesses($Package) {

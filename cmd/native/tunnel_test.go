@@ -4,15 +4,21 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"meenthropic/internal/wireguard"
 
 	"github.com/miekg/dns"
 	"golang.zx2c4.com/wireguard/conn"
@@ -24,16 +30,15 @@ func TestWireGuardDNSAndTCP(t *testing.T) {
 	if os.Getenv("MEENTHROPIC_WG_SMOKE") != "1" {
 		t.Skip("set MEENTHROPIC_WG_SMOKE=1 to run the real local UDP integration test")
 	}
-	generate := func() (private, public string) {
+	generate := func() *ecdh.PrivateKey {
 		t.Helper()
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return hex.EncodeToString(key.Bytes()), hex.EncodeToString(key.PublicKey().Bytes())
+		return key
 	}
-	serverPrivate, serverPublic := generate()
-	clientPrivate, clientPublic := generate()
+	serverKey, clientKey := generate(), generate()
 	serverIP, clientIP := netip.MustParseAddr("10.77.0.1"), netip.MustParseAddr("10.77.0.2")
 	serverTun, serverStack, err := netstack.CreateNetTUN([]netip.Addr{serverIP}, nil, 1420)
 	if err != nil {
@@ -41,7 +46,8 @@ func TestWireGuardDNSAndTCP(t *testing.T) {
 	}
 	link := device.NewDevice(serverTun, conn.NewStdNetBind(), device.NewLogger(device.LogLevelSilent, ""))
 	defer link.Close()
-	if err := link.IpcSet("private_key=" + serverPrivate + "\npublic_key=" + clientPublic + "\nallowed_ip=" + clientIP.String() + "/32\n"); err != nil {
+	if err := link.IpcSet("private_key=" + hex.EncodeToString(serverKey.Bytes()) + "\npublic_key=" +
+		hex.EncodeToString(clientKey.PublicKey().Bytes()) + "\nallowed_ip=" + clientIP.String() + "/32\n"); err != nil {
 		t.Fatal("cannot configure the synthetic server peer")
 	}
 	if err := link.Up(); err != nil {
@@ -93,19 +99,21 @@ func TestWireGuardDNSAndTCP(t *testing.T) {
 			_, _ = conn.Write([]byte("inner TCP"))
 		}
 	}()
-	cfg := profile{
-		addresses: []netip.Addr{clientIP},
-		resolvers: []netip.Addr{serverIP},
-		mtu:       1420,
-		endpoint:  peerEndpoint{host: "127.0.0.1", port: uint16(serverPort)},
-		ipc:       "private_key=" + clientPrivate + "\npublic_key=" + serverPublic + "\nallowed_ip=" + serverIP.String() + "/32\n",
+	cfg, err := wireguard.ParseProfile(strings.NewReader(fmt.Sprintf(
+		"[Interface]\nPrivateKey = %s\nAddress = %s/32\nDNS = %s\n[Peer]\nPublicKey = %s\nEndpoint = 192.0.2.1:%s\nAllowedIPs = %s/32\n",
+		base64.StdEncoding.EncodeToString(clientKey.Bytes()), clientIP, serverIP,
+		base64.StdEncoding.EncodeToString(serverKey.PublicKey().Bytes()), port, serverIP)))
+	if err != nil {
+		t.Fatal(err)
 	}
-	client, closeClient, err := openTunnel(cfg)
+	// The production profile parser rejects loopback peers. Keep the fixture on the local machine.
+	endpoint := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), uint16(serverPort))
+	client, closeClient, err := cfg.Open(endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer closeClient()
-	r := runtime{stack: client, resolvers: []netip.Addr{serverIP}}
+	r := runtime{stack: client, resolvers: cfg.Resolvers()}
 	query := new(dns.Msg).SetQuestion("meenthropic.invalid.", dns.TypeA)
 	localDNS, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	if err != nil {
@@ -133,5 +141,26 @@ func TestWireGuardDNSAndTCP(t *testing.T) {
 	data, err := io.ReadAll(tcp)
 	if err != nil || string(data) != "inner TCP" {
 		t.Fatalf("the virtual TCP connection did not reach the WireGuard peer: %v, %q", err, data)
+	}
+	if err := link.Down(); err != nil {
+		t.Fatal(err)
+	}
+	r.verified = time.Now()
+	r.enableLocked()
+	transport := r.control("test")
+	prepare := httptest.NewRequest(http.MethodPost, "/prepare", nil)
+	prepare.Header.Set("Authorization", "Bearer test")
+	transport.ServeHTTP(httptest.NewRecorder(), prepare)
+	lost := new(dns.Msg).SetQuestion(r.probeDNS, dns.TypeA)
+	reply, _, err := (&dns.Client{Timeout: 5 * time.Second}).Exchange(lost, localDNS.LocalAddr().String())
+	if err != nil || reply.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("the DNS resolver did not fail closed when WireGuard stopped: %v", err)
+	}
+	verify := httptest.NewRequest(http.MethodPost, "/verify", nil)
+	verify.Header.Set("Authorization", "Bearer test")
+	verification := httptest.NewRecorder()
+	transport.ServeHTTP(verification, verify)
+	if verification.Code != http.StatusConflict || r.state().Unlocked {
+		t.Fatal("proxy remained unlocked after the WireGuard peer went down")
 	}
 }

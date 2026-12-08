@@ -1,4 +1,4 @@
-package main
+package wireguard
 
 import (
 	"context"
@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+
+	"meenthropic/internal/dnsname"
 
 	"github.com/miekg/dns"
 )
@@ -26,7 +28,7 @@ func lookupBootstrapDNS(ctx context.Context, name string, servers []netip.Addr) 
 }
 
 func queryBootstrapDNS(ctx context.Context, name string, servers []netip.Addr, exchange func(context.Context, *dns.Msg, string) (*dns.Msg, error)) ([]netip.Addr, error) {
-	if !strings.ContainsRune(strings.TrimSuffix(name, "."), '.') || !validPeerHostname(name) {
+	if !strings.ContainsRune(strings.TrimSuffix(name, "."), '.') || !dnsname.IsHostname(name) {
 		return nil, errors.New("endpoint bootstrap requires a qualified hostname")
 	}
 	name = dns.Fqdn(name)

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"meenthropic/internal/dnsname"
+
 	"github.com/miekg/dns"
 )
 
@@ -21,17 +23,24 @@ type selection struct {
 	conns  map[net.Conn]struct{}
 }
 
+// outbound dials only over the selected transport. There is no host-network fallback.
+type outbound interface {
+	DialContext(context.Context, string, string) (net.Conn, error)
+}
+
 type runtime struct {
-	stack     tunnelStack
-	resolvers []netip.Addr
-	mu        sync.Mutex
-	active    *selection
-	probeDNS  string
-	probeSeen bool
-	accepted  uint64
-	verified  time.Time
-	log       *connectionLog
-	nextConn  atomic.Uint64
+	stack         outbound
+	route         string
+	resolvers     []netip.Addr
+	mu            sync.Mutex
+	active        *selection
+	probeDNS      string
+	probeSeen     bool
+	accepted      uint64
+	verified      time.Time
+	verifiedProbe string
+	log           *connectionLog
+	nextConn      atomic.Uint64
 }
 
 func (r *runtime) enableLocked() {
@@ -44,12 +53,37 @@ func (r *runtime) enableLocked() {
 func (r *runtime) lock() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.disableLocked()
+}
+
+func (r *runtime) disableLocked() {
 	if s := r.active; s != nil {
 		r.active = nil
 		s.cancel()
 		for c := range s.conns {
 			_ = c.Close()
 		}
+	}
+}
+
+const proofLifetime = 70 * time.Second
+
+func (r *runtime) expireProof(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != nil && now.Sub(r.verified) >= proofLifetime {
+		r.disableLocked()
+	}
+}
+
+func (r *runtime) rejectProbe(challenge string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.probeDNS == challenge {
+		r.verified = time.Time{}
+		r.verifiedProbe = ""
+		r.probeSeen = false
+		r.disableLocked()
 	}
 }
 
@@ -82,7 +116,7 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 	}
 	id := r.nextConn.Add(1)
 	started := time.Now()
-	event := connectionEvent{Event: "connect", Connection: id, Route: "wireguard"}
+	event := connectionEvent{Event: "connect", Connection: id, Route: r.route}
 	reject := func(status int, result, message string) {
 		event.Status, event.Result = status, result
 		event.ElapsedMS = time.Since(started).Milliseconds()
@@ -172,7 +206,7 @@ func logDestination(host, port string) string {
 	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
 		return net.JoinHostPort(ip.String(), port)
 	}
-	if validPeerHostname(host) {
+	if dnsname.IsHostname(host) {
 		return net.JoinHostPort(strings.ToLower(host), port)
 	}
 	return ""
@@ -208,21 +242,15 @@ func (r *runtime) exchange(req *dns.Msg) (*dns.Msg, error) {
 }
 
 func (r *runtime) query(ctx context.Context, req *dns.Msg, resolver netip.AddrPort, tcp bool) (*dns.Msg, error) {
-	var upstream net.Conn
-	var err error
-	if tcp {
-		upstream, err = r.stack.DialContext(ctx, "tcp", resolver.String())
-	} else {
-		upstream, err = r.stack.DialUDPAddrPort(netip.AddrPort{}, resolver)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer upstream.Close()
 	method := "udp"
 	if tcp {
 		method = "tcp"
 	}
+	upstream, err := r.stack.DialContext(ctx, method, resolver.String())
+	if err != nil {
+		return nil, err
+	}
+	defer upstream.Close()
 	client := &dns.Client{Net: method, Timeout: 3 * time.Second, UDPSize: 1232}
 	response, _, err := client.ExchangeWithConnContext(ctx, req, &dns.Conn{Conn: upstream, UDPSize: 1232})
 	if err != nil {

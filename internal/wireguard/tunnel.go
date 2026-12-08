@@ -1,4 +1,4 @@
-package main
+package wireguard
 
 import (
 	"bufio"
@@ -14,12 +14,14 @@ import (
 	"strings"
 	"time"
 
+	"meenthropic/internal/dnsname"
+
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-type profile struct {
+type Profile struct {
 	addresses []netip.Addr
 	resolvers []netip.Addr
 	mtu       int
@@ -27,8 +29,8 @@ type profile struct {
 	endpoint  peerEndpoint
 }
 
-func parseProfile(input io.Reader) (profile, error) {
-	cfg := profile{mtu: 1420}
+func ParseProfile(input io.Reader) (Profile, error) {
+	cfg := Profile{mtu: 1420}
 	scanner := bufio.NewScanner(io.LimitReader(input, 128*1024+1))
 	scanner.Buffer(make([]byte, 4096), 16384)
 	var private, peer []string
@@ -45,7 +47,7 @@ func parseProfile(input io.Reader) (profile, error) {
 		if strings.EqualFold(value, "[interface]") || strings.EqualFold(value, "[peer]") {
 			header := strings.ToLower(value)
 			if seen[header] || header == "[peer]" && section != "[interface]" {
-				return profile{}, errors.New("profile must contain one interface and one peer")
+				return Profile{}, errors.New("profile must contain one interface and one peer")
 			}
 			seen[header] = true
 			section = header
@@ -53,8 +55,8 @@ func parseProfile(input io.Reader) (profile, error) {
 		}
 		name, setting, found := strings.Cut(value, "=")
 		name, setting = strings.ToLower(strings.TrimSpace(name)), strings.TrimSpace(setting)
-		invalid := func() (profile, error) {
-			return profile{}, fmt.Errorf("invalid or unsupported WireGuard setting on line %d", line)
+		invalid := func() (Profile, error) {
+			return Profile{}, fmt.Errorf("invalid or unsupported WireGuard setting on line %d", line)
 		}
 		if !found || setting == "" || seen[section+name] {
 			return invalid()
@@ -64,7 +66,7 @@ func parseProfile(input io.Reader) (profile, error) {
 		case "[interface]privatekey":
 			key, err := decodeKey(setting)
 			if err != nil {
-				return profile{}, fmt.Errorf("invalid WireGuard PrivateKey on line %d: expected 32 bytes encoded in Base64", line)
+				return Profile{}, fmt.Errorf("invalid WireGuard PrivateKey on line %d: expected 32 bytes encoded in Base64", line)
 			}
 			private = append(private, "private_key="+key)
 		case "[interface]address", "[interface]dns":
@@ -108,7 +110,7 @@ func parseProfile(input io.Reader) (profile, error) {
 				if name == "presharedkey" {
 					field = "PresharedKey"
 				}
-				return profile{}, fmt.Errorf("invalid WireGuard %s on line %d: expected 32 bytes encoded in Base64", field, line)
+				return Profile{}, fmt.Errorf("invalid WireGuard %s on line %d: expected 32 bytes encoded in Base64", field, line)
 			}
 			if name == "publickey" {
 				public = "public_key=" + key
@@ -118,7 +120,7 @@ func parseProfile(input io.Reader) (profile, error) {
 		case "[peer]endpoint":
 			endpoint, err := parsePeerEndpoint(setting)
 			if err != nil {
-				return profile{}, fmt.Errorf("invalid WireGuard Endpoint on line %d: expected IP or hostname and UDP port", line)
+				return Profile{}, fmt.Errorf("invalid WireGuard Endpoint on line %d: expected IP or hostname and UDP port", line)
 			}
 			cfg.endpoint = endpoint
 		case "[peer]allowedips":
@@ -140,11 +142,11 @@ func parseProfile(input io.Reader) (profile, error) {
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return profile{}, errors.New("cannot read WireGuard profile")
+		return Profile{}, errors.New("cannot read WireGuard profile")
 	}
 	if len(cfg.addresses) == 0 || len(cfg.resolvers) == 0 || !seen["[interface]privatekey"] ||
 		!seen["[peer]publickey"] || !seen["[peer]endpoint"] || !seen["[peer]allowedips"] {
-		return profile{}, errors.New("profile requires Address, DNS, interface and peer keys, Endpoint and AllowedIPs")
+		return Profile{}, errors.New("profile requires Address, DNS, interface and peer keys, Endpoint and AllowedIPs")
 	}
 	// UAPI peer settings must follow its public key, even when the profile lists it later.
 	cfg.ipc = strings.Join(append(append(private, public), peer...), "\n") + "\n"
@@ -169,33 +171,10 @@ func parsePeerEndpoint(setting string) (peerEndpoint, error) {
 		if !usablePeerIP(ip) {
 			return peerEndpoint{}, errors.New("invalid endpoint address")
 		}
-	} else if !validPeerHostname(host) {
+	} else if !dnsname.IsHostname(host) {
 		return peerEndpoint{}, errors.New("invalid endpoint hostname")
 	}
 	return peerEndpoint{host: host, port: uint16(port)}, nil
-}
-
-func validPeerHostname(host string) bool {
-	name := strings.TrimSuffix(host, ".")
-	if len(name) == 0 || len(name) > 253 {
-		return false
-	}
-	hasLetter := false
-	for _, label := range strings.Split(name, ".") {
-		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return false
-		}
-		for _, character := range label {
-			switch {
-			case character >= 'a' && character <= 'z', character >= 'A' && character <= 'Z':
-				hasLetter = true
-			case character >= '0' && character <= '9', character == '-':
-			default:
-				return false
-			}
-		}
-	}
-	return hasLetter
 }
 
 func usablePeerIP(ip netip.Addr) bool {
@@ -233,33 +212,14 @@ func decodeKey(s string) (string, error) {
 	return hex.EncodeToString(key), nil
 }
 
-type tunnelStack interface {
-	DialContext(context.Context, string, string) (net.Conn, error)
-	DialUDPAddrPort(netip.AddrPort, netip.AddrPort) (net.Conn, error)
-}
-
-type userspaceStack struct{ *netstack.Net }
-
-func (s userspaceStack) DialUDPAddrPort(local, remote netip.AddrPort) (net.Conn, error) {
-	return s.Net.DialUDPAddrPort(local, remote)
-}
-
-func openTunnel(cfg profile) (tunnelStack, func(), error) {
-	endpoint, err := resolveTunnelEndpoint(cfg)
-	if err != nil {
-		return nil, nil, err
-	}
-	return openResolvedTunnel(cfg, endpoint)
-}
-
-func resolveTunnelEndpoint(cfg profile) (netip.AddrPort, error) {
+func (cfg Profile) ResolveEndpoint() (netip.AddrPort, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	// Resolve only the VPN endpoint on the host. Tunnel destinations use the private stack's resolver.
 	return cfg.endpoint.resolve(ctx, lookupVPNEndpoint)
 }
 
-func openResolvedTunnel(cfg profile, endpoint netip.AddrPort) (tunnelStack, func(), error) {
+func (cfg Profile) Open(endpoint netip.AddrPort) (*netstack.Net, func(), error) {
 	tun, stack, err := netstack.CreateNetTUN(cfg.addresses, cfg.resolvers, cfg.mtu)
 	if err != nil {
 		return nil, nil, errors.New("cannot create the private WireGuard network stack")
@@ -269,5 +229,7 @@ func openResolvedTunnel(cfg profile, endpoint netip.AddrPort) (tunnelStack, func
 		link.Close()
 		return nil, nil, errors.New("cannot start WireGuard with this profile")
 	}
-	return userspaceStack{stack}, link.Close, nil
+	return stack, link.Close, nil
 }
+
+func (cfg Profile) Resolvers() []netip.Addr { return cfg.resolvers }
