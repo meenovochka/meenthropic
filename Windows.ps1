@@ -53,10 +53,6 @@ namespace Meenthropic {
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        private static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, ref ExtendedLimits limits, uint size);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -87,17 +83,6 @@ namespace Meenthropic {
 
         public void Dispose() { job.Dispose(); }
 
-        public static void Terminate(string name) {
-            const uint jobTerminate = 0x0008;
-            using (var handle = OpenJobObject(jobTerminate, false, name)) {
-                if (handle.IsInvalid) {
-                    int error = Marshal.GetLastWin32Error();
-                    if (error == 2) return;
-                    throw new Win32Exception(error);
-                }
-                if (!TerminateJobObject(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-            }
-        }
     }
 
     public static class NativeWindows {
@@ -139,8 +124,55 @@ function Test-ClaudeRunning {
 }
 
 function Stop-NamedClaudeJob([string]$Name) {
-    Import-MeenthropicWindows
-    [Meenthropic.ClaudeJob]::Terminate($Name)
+    if (-not ('Meenthropic.JobShutdown' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.ComponentModel;
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace Meenthropic {
+    public static class JobShutdown {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Accounting {
+            public long UserTime, KernelTime, PeriodUserTime, PeriodKernelTime;
+            public uint PageFaults, TotalProcesses, ActiveProcesses, TerminatedProcesses;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool QueryInformationJobObject(SafeFileHandle job, int kind, out Accounting info, uint length, IntPtr returned);
+
+        public static void Terminate(string name) {
+            const uint queryAndTerminate = 0x000C;
+            using (var handle = OpenJobObject(queryAndTerminate, false, name)) {
+                if (handle.IsInvalid) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 2) return;
+                    throw new Win32Exception(error);
+                }
+                if (!TerminateJobObject(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var elapsed = Stopwatch.StartNew();
+                while (elapsed.ElapsedMilliseconds < 5000) {
+                    Accounting info;
+                    if (!QueryInformationJobObject(handle, 1, out info, (uint)Marshal.SizeOf(typeof(Accounting)), IntPtr.Zero))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
+                    if (info.ActiveProcesses == 0) return;
+                    Thread.Sleep(25);
+                }
+                throw new TimeoutException("The Claude job still contains active processes.");
+            }
+        }
+    }
+}
+'@ -ErrorAction Stop | Out-Null
+    }
+    [Meenthropic.JobShutdown]::Terminate($Name)
 }
 
 function Get-ClaudeDesktopProcesses($Package) {
@@ -150,6 +182,30 @@ function Get-ClaudeDesktopProcesses($Package) {
         try {
             if ($process.Path -and $Package.Executables -contains $process.Path) { $process }
         } catch { continue }
+    }
+}
+
+function Get-ClaudeBundledCodePaths($Package, [string]$LocalPath = $env:LOCALAPPDATA, [string]$RoamingPath = $env:APPDATA) {
+    if (-not $Package -or $Package.Family -ne 'Claude_pzs8sxrjxfjjc') { return }
+    $roots = @(
+        (Join-Path $LocalPath ('Claude-Data\' + $Package.Family.ToLowerInvariant() + '\claude-code')),
+        (Join-Path $LocalPath ('Packages\' + $Package.Family + '\LocalCache\Roaming\Claude\claude-code')),
+        (Join-Path $RoamingPath 'Claude\claude-code')
+    )
+    foreach ($root in $roots) {
+        $store = Get-Item -LiteralPath $root -Force -ErrorAction SilentlyContinue
+        if (-not $store -or -not $store.PSIsContainer -or ($store.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        foreach ($version in (Get-ChildItem -LiteralPath $root -Directory -Force)) {
+            if ($version.Name -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+                ($version.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $locations = @($version) + @(Get-ChildItem -LiteralPath $version.FullName -Directory -Force | Where-Object {
+                $_.Name -match '^[a-f0-9]{8,128}$' -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            })
+            foreach ($directory in $locations) {
+                $exe = Get-Item -LiteralPath (Join-Path $directory.FullName 'claude.exe') -Force -ErrorAction SilentlyContinue
+                if ($exe -and -not $exe.PSIsContainer -and -not ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $exe.FullName }
+            }
+        }
     }
 }
 

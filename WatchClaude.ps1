@@ -8,10 +8,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Windows.ps1')
+. (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
 
 $launcher = Get-Process -Id $LauncherPid
 $engine = $null
 $mutex = $null
+$lease = $null
 $sessionOwned = $false
 try {
     [void]$launcher.Handle
@@ -26,6 +28,7 @@ try {
         $mutex = [Threading.Mutex]::new($false, 'Global\meenthropic-native-session')
         try { $sessionOwned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $sessionOwned = $true }
         if (-not $sessionOwned) { exit 1 }
+        $lease = [Threading.EventWaitHandle]::new($true, 'ManualReset', (Get-GuardObjectName $WatchEvent 'lease'))
     }
     $active = [Threading.EventWaitHandle]::OpenExisting($WatchEvent)
     try {
@@ -36,7 +39,7 @@ try {
                 while (-not $launcher.WaitForExit(250) -and -not $engine.HasExited) { }
             } else { $launcher.WaitForExit() }
             if ($active.WaitOne(0)) {
-                if ($engine) { Stop-NamedClaudeJob ($WatchEvent + '-job') }
+                if ($engine) { Stop-NamedClaudeJob (Get-GuardObjectName $WatchEvent 'job') }
                 # AppX activation runs out-of-process and can finish just after the launcher dies.
                 Stop-MeenthropicClaude $package -IncludeCowork -SessionId $sessionId | Out-Null
                 Start-Sleep -Milliseconds 400
@@ -53,6 +56,7 @@ try {
         } finally { [void]$ready.Reset(); $ready.Dispose() }
     } finally { $active.Dispose() }
 } finally {
+    if ($lease) { $lease.Dispose() }
     if ($sessionOwned) { $mutex.ReleaseMutex() }
     if ($mutex) { $mutex.Dispose() }
     if ($engine) { $engine.Dispose() }

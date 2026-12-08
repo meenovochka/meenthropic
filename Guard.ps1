@@ -12,28 +12,10 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Windows.ps1')
+. (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
+. (Join-Path $PSScriptRoot 'NetworkRecovery.ps1')
 
-$group = 'meenthropic: защищённый Claude'
-$marker = 'meenthropic-nrpt-loopback-v1'
-$prefix = 'meenthropic-native-v1-'
 $outsideLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
-
-function Get-OwnedFirewall([string]$Store) {
-    Get-NetFirewallRule -PolicyStore $Store | Where-Object {
-        $_.Group -eq $group -and $_.Name.StartsWith($prefix, [StringComparison]::Ordinal)
-    }
-}
-
-function Get-OwnedDns {
-    Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq $marker -and $_.Comment -eq $marker }
-}
-
-function Remove-OwnedDns {
-    foreach ($rule in @(Get-OwnedDns)) {
-        # The DNS provider asks for its own confirmation unless Force is set.
-        Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false
-    }
-}
 
 function Get-GuardSpec($Package) {
     Import-MeenthropicWindows
@@ -43,6 +25,7 @@ function Get-GuardSpec($Package) {
         $candidate = Join-Path $Package.Directory $rel
         if (Test-Path -LiteralPath $candidate -PathType Leaf) { $executables += $candidate }
     }
+    $executables = @($executables + @(Get-ClaudeBundledCodePaths $Package) | Sort-Object -Unique)
     for ($index = 0; $index -lt $executables.Count; $index++) {
         [pscustomobject]@{ Key = ('exe-' + $index); Kind = 'Program'; Value = $executables[$index] }
     }
@@ -131,7 +114,9 @@ function Invoke-GuardWorker([string]$ScriptPath, [string]$WorkerResult, [int]$Ti
 function Start-ClaudeExitWatch {
     $ready = [Threading.EventWaitHandle]::OpenExisting($ClaudeWatchEvent + '-ready')
     try {
-        if ($ready.WaitOne(0)) { return }
+        $leaseName = Get-GuardObjectName $ClaudeWatchEvent 'lease'
+        if ($ready.WaitOne(0) -and (Test-GuardWatchLease $leaseName)) { return }
+        [void]$ready.Reset()
         $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'))
         $info.UseShellExecute = $false
         $info.CreateNoWindow = $true
@@ -141,7 +126,7 @@ function Start-ClaudeExitWatch {
             '-WatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent)) -join ' '
         $watch = [Diagnostics.Process]::Start($info)
         try {
-            if (-not $ready.WaitOne(10000) -or $watch.HasExited) {
+            if (-not $ready.WaitOne(10000) -or $watch.HasExited -or -not (Test-GuardWatchLease $leaseName)) {
                 if (-not $watch.HasExited) { $watch.Kill() }
                 throw 'Не удалось запустить восстановление сети. Возможно, защита уже запущена в другом окне.'
             }
@@ -153,60 +138,47 @@ function Test-GuardSessionOwner {
     if (-not $ClaudeWatchEvent) { return $false }
     try { $ready = [Threading.EventWaitHandle]::OpenExisting($ClaudeWatchEvent + '-ready') }
     catch [Threading.WaitHandleCannotBeOpenedException] { return $false }
-    try { return $ready.WaitOne(0) } finally { $ready.Dispose() }
+    try { return ($ready.WaitOne(0) -and (Test-GuardWatchLease (Get-GuardObjectName $ClaudeWatchEvent 'lease'))) }
+    finally { $ready.Dispose() }
 }
 
 function Invoke-Guard {
     if ($Action -eq 'Inspect') { return Get-GuardSnapshot }
-    $mutex = [Threading.Mutex]::new($false, 'Global\meenthropic-native-guard')
+    $mutex = [Threading.Mutex]::new($false, $guardMutexName)
     $acquired = $false
     try {
         $waitSeconds = if ($Recovery) { 50 } else { 5 }
         try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds($waitSeconds)) }
         catch [Threading.AbandonedMutexException] { $acquired = $true }
         if (-not $acquired) { throw 'Другая операция meenthropic меняет правила сети. Повторите после её завершения.' }
-        if ($Action -eq 'Arm' -and $LauncherPid) {
-            foreach ($identity in @(@{ Id = $LauncherPid; Start = $LauncherStart }, @{ Id = $EnginePid; Start = $EngineStart })) {
-                $process = Get-Process -Id $identity.Id -ErrorAction SilentlyContinue
-                try {
-                    if (-not $process -or $process.HasExited -or $process.StartTime.ToUniversalTime().Ticks -ne $identity.Start) {
-                        throw 'Лаунчер или сетевое ядро завершились до установки правил.'
-                    }
-                } finally { if ($process) { $process.Dispose() } }
-            }
-        }
-        if (Test-ClaudeRunning) { throw 'Полностью завершите Claude Desktop, включая значок в трее.' }
-
         if ($Action -eq 'Release') {
-            $package = $null
-            try { $package = Get-ClaudePackage } catch { }
-            if ($package) {
-                $roots = @(Get-ClaudeSessionRoots $package (Get-Process -Id $PID).SessionId)
-                try {
-                    $cowork = Get-OwnedCoworkService $package
-                    if ($roots.Count -or ($cowork -and $cowork.Status -ne 'Stopped')) {
-                        throw 'Завершите фоновые процессы Claude Desktop и службу Cowork перед снятием защиты.'
-                    }
-                } finally { foreach ($root in $roots) { $root.Dispose() } }
-            }
-            $hadDns = @(Get-OwnedDns).Count -gt 0
-            if ($hadDns) { Remove-OwnedDns }
-            foreach ($rule in @(Get-OwnedFirewall PersistentStore)) {
-                Remove-NetFirewallRule -InputObject $rule -Confirm:$false
-            }
-            if ($hadDns) { Clear-DnsClientCache }
-            return Get-GuardSnapshot
+            Restore-OwnedNetworkPolicy
+            try { Remove-NetworkRecoveryTask } catch { Write-Verbose $_.Exception.Message }
+            return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = '' }
         }
 
+        if (-not $LauncherPid -or -not $EnginePid -or -not $ClaudeWatchEvent) {
+            throw 'Подготовьте подключение через окно meenthropic.'
+        }
+        $state = [pscustomobject]@{
+            Task = $recoveryTask; Description = $recoveryTag + $ClaudeWatchEvent
+            Lease = Get-GuardObjectName $ClaudeWatchEvent 'lease'; Job = Get-GuardObjectName $ClaudeWatchEvent 'job'
+            LauncherPid = $LauncherPid; LauncherStart = $LauncherStart; EnginePid = $EnginePid; EngineStart = $EngineStart
+            EnginePath = Join-Path $PSScriptRoot 'bin\meenthropic-network.exe'
+        }
+        if (-not (Test-RecoverySessionAlive $state)) { throw 'Лаунчер, сетевое ядро или наблюдатель завершились до установки правил.' }
+        if (Test-ClaudeRunning) { throw 'Полностью завершите Claude Desktop, включая значок в трее.' }
         $package = Get-ClaudePackage
         $armed = [pscustomobject]@{ Armed = $true; HasRules = $true; Version = $package.Version }
-        if (Test-Guard $package) { return $armed }
-        if (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) {
+        $alreadyArmed = Test-Guard $package
+        if (-not $alreadyArmed -and (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count)) {
             throw 'Найдены частичные правила meenthropic. Восстановите сети через «Завершить защиту», затем запустите её заново.'
         }
-        if (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count) {
+        if (-not $alreadyArmed -and (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count)) {
             throw 'На ПК уже настроена политика NRPT. meenthropic не будет изменять её автоматически.'
         }
+        Register-NetworkRecoveryTask $state ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'NetworkPolicy.ps1')))
+        if ($alreadyArmed) { return $armed }
         $created = [Collections.Generic.List[string]]::new()
         $dnsAdded = $false
         try {
@@ -244,7 +216,8 @@ try {
         if ($Recovery) { $extra = @('-Recovery') }
         if ($Action -eq 'Arm' -and $ClaudeWatchEvent) {
             Start-ClaudeExitWatch
-            $extra = @('-LauncherPid', $LauncherPid, '-LauncherStart', $LauncherStart, '-EnginePid', $EnginePid, '-EngineStart', $EngineStart)
+            $extra = @('-LauncherPid', $LauncherPid, '-LauncherStart', $LauncherStart, '-EnginePid', $EnginePid, '-EngineStart', $EngineStart,
+                '-ClaudeWatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent))
         }
         $workerResult = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-guard-' + [guid]::NewGuid().ToString('N') + '.json')
         if ($Recovery -or (Test-GuardSessionOwner)) {

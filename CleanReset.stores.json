@@ -2,18 +2,26 @@
   "packageFamily": "Claude_pzs8sxrjxfjjc",
   "desktopRoots": {
     "Roaming": ["Claude", "AnthropicClaude"],
-    "Local": ["Claude", "AnthropicClaude"],
+    "Local": ["Claude", "AnthropicClaude", "Claude-Data"],
     "Package": ["LocalCache/Roaming/Claude", "LocalCache/Local/Claude", "LocalCache/Roaming/AnthropicClaude", "LocalCache/Local/AnthropicClaude", "LocalState", "RoamingState", "TempState"]
   },
+  "packagedDesktopDataRoot": "Claude-Data",
+  "tempRoot": "claude",
+  "tempOutputPattern": "^[A-Za-z0-9_-]{1,128}\\.output$",
   "desktopEntries": [
     "claude_desktop_config.json", "developer_settings.json", "extensions-installations.json", "extensions-settings.json",
     "Claude Extensions", "Claude Extensions Settings", "config.json", "Preferences", "Secure Preferences", "Local State",
     "Cookies", "Cookies-journal", "Network", "Local Storage", "Session Storage", "IndexedDB", "WebStorage", "Service Worker",
     "blob_storage", "shared_proto_db", "SharedStorage", "SharedStorage-wal", "DIPS", "DIPS-wal", "QuotaManager", "QuotaManager-journal",
     "Preferences.bak", "Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache", "Crashpad", "logs",
-    "Partitions", "Session Data", "databases", "File System", "Local State.bak"
+    "Partitions", "Session Data", "databases", "File System", "Local State.bak",
+    "claude-code-sessions", "ccd-session-secrets", "git-worktrees.json", "rpm", "Extension State", "Shared Dictionary",
+    "GPUPersistentCache", "GrShaderCache", "ShaderCache", "VideoDecodeStats", "sentry", "ant-did", "fcache",
+    "declarative_performance_observer.db", "declarative_performance_observer.db-journal", "spaces-present",
+    "artifact-apps-installed-win32.json", "cowork-enabled-cli-ops.json", "cowork-memory-resets.json",
+    "last-good-load.json", "launch-image-pages.json", "plan-usage-history.json", "ssh-remote-server-state.json", "window-state.json"
   ],
-  "desktopPattern": "^\\.user-data-(?:ids|left)\\.[A-Za-z0-9._-]+$",
+  "desktopPattern": "^(?:\\.user-data-(?:ids|left)\\.[A-Za-z0-9._-]+|host-creds-[A-Za-z0-9._-]+\\.json)$",
   "packageSettings": ["Settings/settings.dat", "Settings/settings.dat.LOG1", "Settings/settings.dat.LOG2"],
   "codeEntries": [
     ".claude.json", ".claude.json.backup", ".credentials.json", "settings.json", "settings.local.json", "CLAUDE.md",

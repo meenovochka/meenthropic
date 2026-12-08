@@ -4,7 +4,7 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-lifecycle-test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temp)
-$fixtureFiles = @('owner.ps1', 'root.ps1', 'child.ps1', 'WatchClaude.ps1', 'Windows.ps1', 'Guard.ps1', 'job-ready', 'spawn', 'child', 'grandchild', 'observed', 'job-stopped', 'recovered')
+$fixtureFiles = @('owner.ps1', 'root.ps1', 'child.ps1', 'WatchClaude.ps1', 'Windows.ps1', 'NetworkPolicy.ps1', 'Guard.ps1', 'job-ready', 'spawn', 'child', 'grandchild', 'observed', 'job-stopped', 'recovered')
 $mockBin = Join-Path $temp 'bin'
 $mockEnginePath = Join-Path $mockBin 'meenthropic-network.exe'
 $shell = Join-Path $PSHOME 'powershell.exe'
@@ -92,6 +92,7 @@ Start-Sleep -Seconds 120
     } finally { $job.Dispose() }
 
     Copy-Item -LiteralPath (Join-Path $appRoot 'WatchClaude.ps1') -Destination (Join-Path $temp 'WatchClaude.ps1')
+    Copy-Item -LiteralPath (Join-Path $appRoot 'NetworkPolicy.ps1') -Destination (Join-Path $temp 'NetworkPolicy.ps1')
     @'
 function Get-ClaudePackage { return 'test-package' }
 function Stop-NamedClaudeJob($Name) {

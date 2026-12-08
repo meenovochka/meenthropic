@@ -1,0 +1,153 @@
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$who = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $who.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run this integration test in elevated Windows PowerShell.' }
+$appRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $appRoot 'Windows.ps1')
+. (Join-Path $appRoot 'NetworkPolicy.ps1')
+. (Join-Path $appRoot 'NetworkRecovery.ps1')
+if (@(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count -or (Test-ClaudeRunning)) {
+    throw 'The Windows integration test needs an idle Claude and meenthropic session.'
+}
+
+$id = [guid]::NewGuid().ToString('N')
+$temp = Join-Path ([IO.Path]::GetTempPath()) "meenthropic-integration-$id"
+[void][IO.Directory]::CreateDirectory($temp)
+$fixtureProgram = Join-Path $temp 'fixture.exe'
+$watchScript = Join-Path $temp 'lease.ps1'
+$shell = Join-Path $PSHOME 'powershell.exe'
+$prefix = "meenthropic-it-$id-"
+$group = $prefix + 'group'
+$marker = $prefix + 'dns'
+$guardMutexName = 'Global\' + $prefix + 'guard'
+$state = [pscustomobject]@{
+    Task = $prefix + 'recovery'; Description = $recoveryTag + $id
+    Lease = 'Global\' + $prefix + 'lease'; Job = 'Global\' + $prefix + 'job'
+    LauncherPid = $PID; LauncherStart = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
+    EnginePid = 0; EngineStart = 0L; EnginePath = $fixtureProgram
+}
+$policySource = @(
+    [IO.File]::ReadAllText((Join-Path $appRoot 'NetworkPolicy.ps1'))
+    ('$group = ''{0}''' -f $group)
+    ('$marker = ''{0}''' -f $marker)
+    ('$prefix = ''{0}''' -f $prefix)
+    ('$guardMutexName = ''{0}''' -f $guardMutexName)
+) -join [Environment]::NewLine
+$ownedFirewall = $prefix + 'owned'
+$foreignFirewall = $prefix + 'foreign'
+$foreignMarker = $prefix + 'another-dns'
+$processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+$job = $null
+
+function Wait-Until([scriptblock]$Condition) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($clock.Elapsed.TotalSeconds -lt 25) {
+        if (& $Condition) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'Timed out waiting for the real Windows recovery task.'
+}
+function New-OwnedFixtureRules {
+    New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
+    Add-DnsClientNrptRule -Namespace ".$prefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
+}
+function Test-TaskRemoved { return -not (Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue) }
+function Assert-Restored {
+    if (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) { throw 'The production recovery code left fixture rules behind.' }
+    if (-not (Get-NetFirewallRule -Name $foreignFirewall -ErrorAction SilentlyContinue) -or
+        -not @(Get-DnsClientNrptRule | Where-Object Comment -eq $foreignMarker).Count) { throw 'Recovery removed an unrelated rule.' }
+}
+
+try {
+    $engineCode = 'public static class MeenthropicIntegrationEngine { public static void Main() { System.Threading.Thread.Sleep(120000); } }'
+    Add-Type -TypeDefinition $engineCode -OutputAssembly $fixtureProgram -OutputType ConsoleApplication
+    @'
+param([string]$Name)
+$ErrorActionPreference = 'Stop'
+$event = [Threading.EventWaitHandle]::new($true, 'ManualReset', $Name)
+try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
+'@ | Set-Content -LiteralPath $watchScript -Encoding ASCII
+    $watch = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-NonInteractive',
+        '-File', (Quote-MeenthropicArgument $watchScript), '-Name', (Quote-MeenthropicArgument $state.Lease))
+    $processes.Add($watch)
+    Wait-Until { Test-GuardWatchLease $state.Lease }
+    $engine = Start-Process -FilePath $fixtureProgram -WindowStyle Hidden -PassThru
+    $processes.Add($engine)
+    $state.EnginePid = $engine.Id
+    $state.EngineStart = $engine.StartTime.ToUniversalTime().Ticks
+    Import-MeenthropicWindows
+    $job = [Meenthropic.ClaudeJob]::new($state.Job)
+    $client = Start-Process -FilePath $fixtureProgram -WindowStyle Hidden -PassThru
+    $processes.Add($client)
+    $job.Attach($client)
+
+    New-OwnedFixtureRules
+    New-NetFirewallRule -Name $foreignFirewall -DisplayName $foreignFirewall -Group 'meenthropic Windows integration control' -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
+    Add-DnsClientNrptRule -Namespace ".foreign-$id.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $foreignMarker | Out-Null
+    $blocked = $false
+    try { Restore-OwnedNetworkPolicy } catch {
+        if ($_.Exception.Message -notmatch 'Claude') { throw }
+        $blocked = $true
+    }
+    if (-not $blocked -or -not @(Get-OwnedDns).Count) { throw 'Recovery lifted rules while a recorded program was alive.' }
+
+    Register-NetworkRecoveryTask $state $policySource
+    $argumentText = (Get-ScheduledTask -TaskName $state.Task).Actions[0].Arguments
+    $encoded = ($argumentText -split ' ')[-1]
+    $payload = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
+    $tokens = $null
+    $parseErrors = $null
+    [void][Management.Automation.Language.Parser]::ParseInput($payload, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors) { throw $parseErrors[0] }
+    [xml]$registered = Export-ScheduledTask -TaskName $state.Task -TaskPath '\'
+    if (-not $registered.SelectSingleNode('//*[local-name()="BootTrigger"]') -or
+        $registered.SelectSingleNode('//*[local-name()="Repetition"]/*[local-name()="Interval"]').InnerText -ne 'PT1M') {
+        throw 'The task has no boot or repeating trigger.'
+    }
+    $before = (Get-ScheduledTaskInfo -TaskName $state.Task).LastRunTime
+    Start-ScheduledTask -TaskName $state.Task
+    Wait-Until {
+        $task = Get-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue
+        $task -and $task.State -ne 'Running' -and (Get-ScheduledTaskInfo -TaskName $state.Task).LastRunTime -gt $before
+    }
+    $lastResult = (Get-ScheduledTaskInfo -TaskName $state.Task).LastTaskResult
+    $dnsCount = @(Get-OwnedDns).Count
+    if ($lastResult -ne 0 -or -not $dnsCount -or $client.HasExited -or $engine.HasExited) {
+        throw "Healthy task run failed: result=$lastResult, args=$($argumentText.Length), DNS=$dnsCount, client exited=$($client.HasExited), engine exited=$($engine.HasExited)."
+    }
+
+    $watch.Kill()
+    [void]$watch.WaitForExit(5000)
+    Start-ScheduledTask -TaskName $state.Task
+    Wait-Until { Test-TaskRemoved }
+    Assert-Restored
+    if (-not $engine.WaitForExit(5000) -or -not $client.WaitForExit(5000)) { throw 'Recovery failed to contain the live backend or client.' }
+
+    # Boot-equivalent stale owner: the same SYSTEM action runs with process identities from the previous session.
+    New-OwnedFixtureRules
+    $state.LauncherStart = 1L
+    Register-NetworkRecoveryTask $state $policySource
+    Start-ScheduledTask -TaskName $state.Task
+    Wait-Until { Test-TaskRemoved }
+    Assert-Restored
+} finally {
+    if (Get-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $state.Task -Confirm:$false
+    }
+    if ($job) { $job.Dispose() }
+    foreach ($process in $processes) {
+        try { if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) } }
+        finally { $process.Dispose() }
+    }
+    foreach ($ruleName in $ownedFirewall, $foreignFirewall) {
+        $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
+        if ($rule) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
+    }
+    foreach ($rule in @(Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq $marker -and $_.Comment -in @($marker, $foreignMarker) })) {
+        Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false
+    }
+    foreach ($file in $fixtureProgram, $watchScript) { [IO.File]::Delete($file) }
+    [IO.Directory]::Delete($temp)
+}
+'Windows Task Scheduler, live watcher crash, stale boot identities, scoped Firewall/NRPT and client isolation passed.'

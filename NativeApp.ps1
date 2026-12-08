@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
 . (Join-Path $PSScriptRoot 'Windows.ps1')
+. (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
 . (Join-Path $PSScriptRoot 'LocalApi.ps1')
 . (Join-Path $PSScriptRoot 'CleanReset.ps1')
 
@@ -345,7 +346,7 @@ function Stop-ClaudeJob {
 function Start-ManagedClaude($Package) {
     Import-MeenthropicWindows
     Stop-ClaudeJob
-    $script:claudeJob = [Meenthropic.ClaudeJob]::new($script:claudeWatchName + '-job')
+    $script:claudeJob = [Meenthropic.ClaudeJob]::new((Get-GuardObjectName $script:claudeWatchName 'job'))
     $tree = @()
     $root = $null
     $confirmed = $false
@@ -458,6 +459,7 @@ $ui.CleanReset.Add_Click({
     try {
         $inputs = @{
             HomePath = $env:USERPROFILE; LocalPath = $env:LOCALAPPDATA; RoamingPath = $env:APPDATA
+            TempPath = [IO.Path]::GetTempPath()
             CustomPaths = @(foreach ($scope in 'Process', 'User', 'Machine') { [Environment]::GetEnvironmentVariable('CLAUDE_CONFIG_DIR', $scope) })
             Preserve = @($PSScriptRoot, $configDir, $ui.ProfilePath.Text)
         }
@@ -481,10 +483,10 @@ $ui.CleanReset.Add_Click({
         }
         Assert-CleanResetClientsStopped $package
         $afterStop = Get-CleanResetPlan @inputs
-        if (@($afterStop.Targets | Where-Object { $plan.Targets -notcontains $_ }).Count) {
-            throw 'После завершения Claude появились новые данные. Повторите сканирование и подтвердите обновлённый список.'
+        if (-not (Test-CleanResetPlanMatches $plan $afterStop)) {
+            throw 'После завершения Claude список или состояние файлов изменились. Повторите сканирование и подтверждение.'
         }
-        $result = Invoke-CleanReset $afterStop
+        $result = Invoke-CleanReset $plan
         $after = Get-CleanResetPlan @inputs
         $remaining = @($result.Failed + $result.Remaining + $after.Targets.ToArray() | Sort-Object -Unique)
         $ui.Message.Text = if ($remaining.Count) {
@@ -502,13 +504,18 @@ $ui.Release.Add_Click({
     } catch { $script:connectionFailed = $true; $ui.Message.Text = $_.Exception.Message; Update-View }
 })
 $ui.Launch.Add_Click({
+    $mutex = [Threading.Mutex]::new($false, $guardMutexName)
+    $acquired = $false
     try {
+        try { $acquired = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+        if (-not $acquired) { throw 'Windows сейчас восстанавливает сеть. Повторите после проверки защиты.' }
         $package = Get-ClaudePackage
         $script:claudePackage = $package
         if ($package.Version -ne $script:guard.Version) { throw 'Claude обновился. Завершите защиту и примените её заново.' }
         $wasRunning = Test-ClaudeRunning
         if ($wasRunning -and -not $script:launched) { throw 'Закройте открытую вне meenthropic копию Claude.' }
-        if (-not $script:claudeWatchReady -or -not $script:claudeWatchReady.WaitOne(0)) {
+        if (-not $script:claudeWatchReady -or -not $script:claudeWatchReady.WaitOne(0) -or
+            -not (Test-GuardWatchLease (Get-GuardObjectName $script:claudeWatchName 'lease'))) {
             throw 'Аварийное завершение Claude не подготовлено. Завершите защиту и подготовьте подключение заново.'
         }
         $script:status = Invoke-LocalApi $script:engine unlock POST
@@ -525,6 +532,9 @@ $ui.Launch.Add_Click({
         $message = $_.Exception.Message
         try { Lock-Client } catch { $message = $_.Exception.Message }
         $ui.Message.Text = $message
+    } finally {
+        if ($acquired) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
     }
     Update-View
 })

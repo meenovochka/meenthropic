@@ -62,13 +62,14 @@ Start-Sleep -Seconds 120
 }
 'Guard worker result, timeout and mutex release passed.'
 
-$isolatedGuard = 'Local\' + [IO.Path]::GetFileName($temp) + '-release'
-foreach ($name in 'Get-OwnedFirewall', 'Get-OwnedDns', 'Remove-OwnedDns', 'Get-GuardSnapshot', 'Invoke-Guard') {
+. (Join-Path $appRoot 'NetworkPolicy.ps1')
+$guardMutexName = 'Local\' + [IO.Path]::GetFileName($temp) + '-release'
+foreach ($name in 'Invoke-Guard') {
     $definition = $guardScript.Find({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
-    . ([ScriptBlock]::Create($definition.Extent.Text.Replace('Global\meenthropic-native-guard', $isolatedGuard)))
+    . ([ScriptBlock]::Create($definition.Extent.Text))
 }
 $group = 'test-owned'
 $prefix = 'meenthropic-native-v1-'
@@ -84,9 +85,16 @@ $script:dns = @(
 )
 $script:flushes = 0
 $script:fixtureClient = $true
-function Test-ClaudeRunning { return $script:fixtureClient }
-function Get-ClaudePackage { throw 'No client in fixture' }
+function Get-ClaudePackage { throw 'Package discovery must not be required for recovery.' }
+function Remove-NetworkRecoveryTask {}
+function Get-RecoveryCoworkService {}
+function Get-CimInstance {
+    if ($script:fixtureClient) { [pscustomobject]@{ Name='claude-ssh-proxy.exe'; ExecutablePath='C:\Fixture\claude-ssh-proxy.exe' } }
+}
 function Get-NetFirewallRule($PolicyStore) { $script:firewall }
+function Get-NetFirewallApplicationFilter {
+    [pscustomobject]@{ Program = 'C:\Fixture\claude-ssh-proxy.exe' }
+}
 function Get-DnsClientNrptRule { $script:dns }
 function Remove-NetFirewallRule($InputObject, [switch]$Confirm) {
     $script:firewall = @($script:firewall | Where-Object Name -ne $InputObject.Name)
