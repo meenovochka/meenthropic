@@ -1,9 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="148" height="24" viewBox="0 0 148 24" role="img" aria-labelledby="title">
-  <title id="title">Windows · WireGuard</title>
-  <rect x=".5" y=".5" width="68" height="23" rx="6" fill="#202923" stroke="#3c5947"/>
-  <rect x="75.5" y=".5" width="72" height="23" rx="6" fill="#202923" stroke="#3c5947"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="165" height="24" viewBox="0 0 165 24" role="img" aria-labelledby="title">
+  <title id="title">Windows x64 · v0.1.0-beta.1</title>
+  <rect x=".5" y=".5" width="79" height="23" rx="6" fill="#202923" stroke="#3c5947"/>
+  <rect x="86.5" y=".5" width="78" height="23" rx="6" fill="#202923" stroke="#3c5947"/>
   <g fill="#e9eee9" font-family="Segoe UI, Arial, sans-serif" font-size="11" font-weight="600" text-anchor="middle">
-    <text x="34.5" y="16">Windows</text>
-    <text x="111.5" y="16">WireGuard</text>
+    <text x="40" y="16">Windows x64</text>
+    <text x="125.5" y="16">v0.1.0-beta.1</text>
   </g>
 </svg>

@@ -211,11 +211,10 @@
         <Button x:Name="LockButton" DockPanel.Dock="Right" Style="{StaticResource DangerButton}"
                 Content="Заблокировать сеть Claude" VerticalAlignment="Center" Margin="16,0,0,0"/>
         <DockPanel>
-          <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource ShieldIcon}"
-                          Width="44" Height="44" Margin="0,0,12,0" Background="#24372C" BorderBrush="#3C5947"
-                          Foreground="{StaticResource Accent}"/>
+          <Image x:Name="BrandLogo" DockPanel.Dock="Left" Width="44" Height="44" Margin="0,0,12,0"
+                 RenderOptions.BitmapScalingMode="HighQuality"/>
           <StackPanel VerticalAlignment="Center">
-            <TextBlock Text="meenthropic" FontSize="24" FontWeight="SemiBold"/>
+            <TextBlock FontSize="24" FontWeight="SemiBold" Foreground="White"><Run Foreground="{StaticResource ReadyColor}">meen</Run><Run>thropic</Run></TextBlock>
             <TextBlock Text="Лаунчер Claude Desktop" Style="{StaticResource Caption}"/>
           </StackPanel>
         </DockPanel>

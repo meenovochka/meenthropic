@@ -1,6 +1,7 @@
-﻿Set-StrictMode -Version Latest
+﻿param([Threading.EventWaitHandle]$ActivationEvent)
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'Windows.ps1')
 . (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
 . (Join-Path $PSScriptRoot 'LocalApi.ps1')
@@ -21,6 +22,20 @@ $configPath = Join-Path $configDir 'native.json'
 $logDirectory = Join-Path $configDir 'logs'
 $connectionLog = Join-Path $logDirectory 'connections.jsonl'
 $binary = Join-Path $PSScriptRoot 'bin\meenthropic-network.exe'
+$launcher = Join-Path $PSScriptRoot 'meenthropic.exe'
+$iconFile = Join-Path $PSScriptRoot 'assets\meenthropic.ico'
+$window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([uri]$iconFile)
+$window.FindName('BrandLogo').Source = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot 'assets\meenthropic.png'))
+$trayIcon = [Drawing.Icon]::new($iconFile, [Windows.Forms.SystemInformation]::SmallIconSize)
+$tray = [Windows.Forms.NotifyIcon]::new()
+$tray.Icon = $trayIcon
+$trayMenu = [Windows.Forms.ContextMenuStrip]::new()
+$trayOpen = $trayMenu.Items.Add('Открыть')
+$trayLock = $trayMenu.Items.Add('Заблокировать сеть Claude')
+$trayExit = $trayMenu.Items.Add('Выход')
+$tray.ContextMenuStrip = $trayMenu
+$script:exiting = $false
+$script:closing = $false
 $script:engine = $null
 $script:policy = $null
 $script:probe = $null
@@ -56,7 +71,7 @@ if (Test-Path -LiteralPath $configPath -PathType Leaf) {
 
 function Update-View {
     $changingPolicy = $script:policy -and $script:policy.Action -ne 'Inspect'
-    $busy = $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or $null -ne $script:stopJob
+    $busy = $script:exiting -or $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or $null -ne $script:stopJob
     $running = $null -ne $script:engine
     $usingTailscale = $ui.Transport.SelectedIndex -eq 1
     $tail = $script:tailscaleState
@@ -102,7 +117,9 @@ function Update-View {
     $ui.Connect.Visibility = if ($protected) { 'Collapsed' } else { 'Visible' }
     $ui.Launch.Visibility = if ($protected) { 'Visible' } else { 'Collapsed' }
     $ui.Release.IsEnabled = -not $busy -and -not $claude
-    $ui.LockButton.IsEnabled = $running
+    $ui.LockButton.IsEnabled = $running -and -not $script:exiting
+    $trayLock.Enabled = $ui.LockButton.IsEnabled
+    $trayExit.Enabled = -not $script:exiting
     $ui.Probe.IsEnabled = $canProbe
     $ui.Launch.IsEnabled = $ready -and -not $script:probe -and (-not $claude -or ($script:launched -and -not $active))
     $ui.Launch.Content = if ($claude -and $script:launched) {
@@ -111,7 +128,9 @@ function Update-View {
     $ui.Terminate.IsEnabled = -not $busy -and $claudeState.CanStop
     $ui.CleanReset.IsEnabled = -not $busy
 
-    $tone, $title, $description = if ($script:recoveringNetwork -or ($changingPolicy -and $script:policy.Action -eq 'Release')) {
+    $tone, $title, $description = if ($script:exiting) {
+        'Busy', 'Завершаем работу', 'Закрываем Claude и восстанавливаем настройки сети.'
+    } elseif ($script:recoveringNetwork -or ($changingPolicy -and $script:policy.Action -eq 'Release')) {
         'Busy', 'Завершаем защиту', 'Windows восстанавливает обычный системный DNS.'
     } elseif ($checking -and -not $blocked) {
         'Busy', 'Проверяем подключение', 'Запуск Claude станет доступен после проверки DNS и HTTPS.'
@@ -140,6 +159,8 @@ function Update-View {
     $ui.ConnectionBanner.Tag = $tone
     $ui.BannerTitle.Text = $title
     $ui.BannerDescription.Text = $description
+    $tooltip = 'meenthropic · ' + $title
+    $tray.Text = $tooltip.Substring(0, [Math]::Min(63, $tooltip.Length))
     $bannerIcon = if ($blocked) { 'BanIcon' } elseif ($tone -eq 'Error') { 'AlertIcon' }
         elseif ($tone -eq 'Busy') { 'NetworkIcon' } else { 'ShieldIcon' }
     $ui.BannerIcon.Content = $window.FindResource($bannerIcon)
@@ -272,8 +293,7 @@ function Invoke-Policy([string]$Action) {
     if ($script:policy) { throw 'Изменение сетевых правил уже выполняется.' }
     [void][IO.Directory]::CreateDirectory($configDir)
     $resultPath = Join-Path $configDir ('guard-' + [guid]::NewGuid().ToString('N') + '.json')
-    $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
-        (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'Guard.ps1')), '-Action', $Action, '-Result',
+    $options = @('-Action', $Action, '-Result',
         (Quote-MeenthropicArgument $resultPath))
     if ($Action -eq 'Arm') {
         if ($script:claudeWatchEngine -ne $script:engine) {
@@ -289,11 +309,11 @@ function Invoke-Policy([string]$Action) {
     } elseif ($Action -eq 'Release' -and $script:claudeWatchName) {
         $options += @('-ClaudeWatchEvent', (Quote-MeenthropicArgument $script:claudeWatchName))
     }
-    $shellPath = Join-Path $PSHOME 'powershell.exe'
     $process = if ($Action -eq 'Inspect') {
-        Start-Process -FilePath $shellPath -ArgumentList $options -WindowStyle Hidden -PassThru
+        Start-BackgroundPowerShell (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
+            (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'Guard.ps1'))) + $options)
     } else {
-        Start-Process -FilePath $shellPath -ArgumentList $options -Verb RunAs -WindowStyle Hidden -PassThru
+        Start-Process -FilePath $launcher -ArgumentList (@('--guard') + $options) -Verb RunAs -PassThru
     }
     $script:policy = [pscustomobject]@{ Action = $Action; Process = $process; Result = $resultPath; Started = [DateTime]::UtcNow }
     Update-View
@@ -340,6 +360,7 @@ function Read-Policy {
             Stop-Engine
             $script:connectionFailed = $false
             $ui.Message.Text = 'Защита завершена, системная политика DNS восстановлена.'
+            if ($script:exiting) { Complete-AppExit }
         } elseif ($script:guard.HasRules) {
             $ui.Message.Text = 'Найдены правила предыдущего сеанса. Подготовьте подключение или завершите защиту.'
         } elseif ($script:connectionFailed -and -not $script:engine) {
@@ -348,7 +369,7 @@ function Read-Policy {
     } catch {
         if ($job.Action -eq 'Arm' -and (-not $script:guard -or -not $script:guard.HasRules)) { Stop-Engine }
         if ($job.Action -ne 'Inspect') { $script:connectionFailed = $true }
-        $ui.Message.Text = $_.Exception.Message
+        if ($script:exiting) { Cancel-AppExit $_.Exception.Message } else { $ui.Message.Text = $_.Exception.Message }
     } finally {
         if (Test-Path -LiteralPath $job.Result -PathType Leaf) { [IO.File]::Delete($job.Result) }
         $job.Process.Dispose()
@@ -382,9 +403,8 @@ function Read-Probe {
 function Invoke-ClaudeTermination {
     [void][IO.Directory]::CreateDirectory($configDir)
     $resultPath = Join-Path $configDir ('stop-' + [guid]::NewGuid().ToString('N') + '.json')
-    $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
-        (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'StopClaude.ps1')), '-Result', (Quote-MeenthropicArgument $resultPath))
-    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $options -Verb RunAs -WindowStyle Hidden -PassThru
+    $options = @('--stop-claude', '-Result', (Quote-MeenthropicArgument $resultPath))
+    $process = Start-Process -FilePath $launcher -ArgumentList $options -Verb RunAs -PassThru
     $script:stopJob = [pscustomobject]@{ Process = $process; Result = $resultPath }
 }
 
@@ -398,7 +418,10 @@ function Read-ClaudeTermination {
         if (-not $stopped.Stopped) { throw $stopped.Error }
         $script:launched = $false
         $ui.Message.Text = 'Claude Desktop и служба Cowork остановлены.'
-    } catch { $ui.Message.Text = $_.Exception.Message }
+        if ($script:exiting) { Complete-AppExitNetwork }
+    } catch {
+        if ($script:exiting) { Cancel-AppExit $_.Exception.Message } else { $ui.Message.Text = $_.Exception.Message }
+    }
     finally {
         if (Test-Path -LiteralPath $job.Result -PathType Leaf) { [IO.File]::Delete($job.Result) }
         $job.Process.Dispose()
@@ -442,6 +465,65 @@ function Start-ManagedClaude($Package) {
         foreach ($process in $tree) { if ($process -ne $root) { $process.Dispose() } }
         if ($root) { $root.Dispose() }
     }
+}
+
+function Show-AppWindow {
+    $window.WindowState = $script:restoredState
+    if (-not $window.IsVisible) { $window.Show() }
+    [void]$window.Activate()
+}
+
+function Complete-AppExit {
+    Stop-Engine
+    $script:closing = $true
+    $window.Close()
+}
+
+function Complete-AppExitNetwork {
+    if (@(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count) {
+        Invoke-Policy Release
+    } else {
+        Complete-AppExit
+    }
+}
+
+function Cancel-AppExit([string]$Message) {
+    $script:exiting = $false
+    $window.Content.IsEnabled = $true
+    $ui.Message.Text = $Message
+    Update-View
+}
+
+function Request-AppExit {
+    if ($script:exiting) { return }
+    Show-AppWindow
+    if ($script:startingConnection -or $script:recoveringNetwork -or $script:stopJob -or
+        ($script:policy -and $script:policy.Action -ne 'Inspect')) {
+        $ui.Message.Text = 'Дождитесь завершения текущей операции.'
+        return
+    }
+    if ([Windows.MessageBox]::Show($window, 'Закрыть meenthropic? Активный сеанс Claude завершится, обычные настройки сети Windows будут восстановлены.',
+        'Выход из meenthropic', [Windows.MessageBoxButton]::YesNo, [Windows.MessageBoxImage]::Warning,
+        [Windows.MessageBoxResult]::No) -ne 'Yes') { return }
+    $script:exiting = $true
+    $window.Content.IsEnabled = $false
+    try {
+        Stop-PolicyInspection
+        Update-View
+        $hasRules = @(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count
+        $managedClaude = $script:launched -or $script:claudeJob -or $hasRules
+        try { Lock-Client } catch { $ui.Message.Text = $_.Exception.Message }
+        Stop-ClaudeJob
+        if ($managedClaude) {
+            $package = $script:claudePackage
+            $state = Get-ClaudeDesktopState $package
+            if ($package -and ($state.CanStop -or $state.DesktopRunning)) {
+                $after = Stop-MeenthropicClaude $package
+                if ($after.CanStop -or $after.DesktopRunning) { Invoke-ClaudeTermination; return }
+            }
+        }
+        Complete-AppExitNetwork
+    } catch { Cancel-AppExit $_.Exception.Message }
 }
 
 $ui.Browse.Add_Click({
@@ -529,14 +611,19 @@ $ui.Connect.Add_Click({
     } finally { $script:startingConnection = $false; Update-View }
 })
 $ui.Probe.Add_Click({ Start-Probe })
-$ui.LockButton.Add_Click({
+function Block-ClaudeNetwork {
     try {
         Lock-Client
         $script:manuallyBlocked = $true
         $ui.Message.Text = 'Активные соединения Claude закрыты.'
     } catch { $script:connectionFailed = $true; $ui.Message.Text = $_.Exception.Message }
     Update-View
-})
+}
+$ui.LockButton.Add_Click({ Block-ClaudeNetwork })
+$trayLock.Add_Click({ Block-ClaudeNetwork })
+$trayOpen.Add_Click({ Show-AppWindow })
+$trayExit.Add_Click({ Request-AppExit })
+$tray.Add_MouseDoubleClick({ param($sender, $eventArgs) if ($eventArgs.Button -eq 'Left') { Show-AppWindow } })
 $ui.Terminate.Add_Click({
     if ([Windows.MessageBox]::Show($window, 'Принудительное завершение может прервать текущую работу Claude. Продолжить?',
         'Завершить Claude', [Windows.MessageBoxButton]::YesNo, [Windows.MessageBoxImage]::Warning) -ne 'Yes') { return }
@@ -658,9 +745,12 @@ $ui.Launch.Add_Click({
 $timer = [Windows.Threading.DispatcherTimer]::new()
 $timer.Interval = [TimeSpan]::FromSeconds(1)
 $timer.Add_Tick({
+    if ($ActivationEvent -and $ActivationEvent.WaitOne(0)) { Show-AppWindow }
     Read-Policy
+    if ($script:closing) { return }
     Read-Probe
     Read-ClaudeTermination
+    if ($script:closing) { return }
     if ($script:engine) {
         if ($script:engine.Process.HasExited) {
             Stop-ClaudeJob
@@ -682,7 +772,7 @@ $timer.Add_Tick({
                 $script:checked = $null
                 $script:tailscaleState = $null
             }
-            if ($script:guard -and $script:guard.Armed -and -not $script:policy -and -not $script:probe -and
+            if (-not $script:exiting -and $script:guard -and $script:guard.Armed -and -not $script:policy -and -not $script:probe -and
                 ($ui.Transport.SelectedIndex -eq 0 -or ($script:tailscaleArmed -and $script:tailscaleState -and $script:tailscaleState.Ready)) -and
                 ([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -ge 35) { Start-Probe }
         }
@@ -696,31 +786,39 @@ $timer.Add_Tick({
     }
     Update-View
 })
+$script:restoredState = [Windows.WindowState]::Normal
+$window.Add_StateChanged({
+    if ($window.WindowState -eq 'Minimized') { $window.Hide() }
+    else { $script:restoredState = $window.WindowState }
+})
 $window.Add_Closing({
     param($source, $eventArgs)
-    if ($script:stopJob) {
+    if (-not $script:closing) {
         $eventArgs.Cancel = $true
-        $ui.Message.Text = 'Дождитесь результата завершения Claude.'
-        return
+        $window.Hide()
     }
-    Stop-PolicyInspection
-    if ($script:startingConnection -or $script:policy) {
-        $eventArgs.Cancel = $true
-        $ui.Message.Text = 'Дождитесь завершения изменения сетевых правил Windows.'
-        return
-    }
-    if ($script:engine -and $script:guard -and $script:guard.HasRules) {
-        $eventArgs.Cancel = $true
-        $ui.Message.Text = 'Закройте Claude и нажмите «Завершить защиту», чтобы восстановить обычный DNS Windows.'
-        return
-    }
-    $timer.Stop()
-    if ($script:probe) { [void]$script:probe.Worker.BeginStop($null, $null) }
-    Stop-Engine
 })
+$window.Add_Closed({ $window.Dispatcher.BeginInvokeShutdown([Windows.Threading.DispatcherPriority]::Normal) })
 $window.Add_ContentRendered({
-    try { Invoke-Policy Inspect } catch { $ui.Message.Text = $_.Exception.Message }
+    if (-not $script:policy) { try { Invoke-Policy Inspect } catch { $ui.Message.Text = $_.Exception.Message } }
 })
+
+function Start-MeenthropicWindow {
+    try {
+        $tray.Visible = $true
+        $window.Show()
+        $timer.Start()
+        [Windows.Threading.Dispatcher]::Run()
+    } finally {
+        $timer.Stop()
+        if ($script:probe) { [void]$script:probe.Worker.BeginStop($null, $null) }
+        $tray.Dispose()
+        $trayMenu.Dispose()
+        $trayIcon.Dispose()
+        Stop-ClaudeJob
+        Stop-Engine
+    }
+}
+
 Update-ProfileHint
-$timer.Start()
-[void]$window.ShowDialog()
+Start-MeenthropicWindow

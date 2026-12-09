@@ -1,5 +1,7 @@
 bin/
 obj/
+/meenthropic.exe
+/dist/
 *.conf
 profile.json
 *.qcow2

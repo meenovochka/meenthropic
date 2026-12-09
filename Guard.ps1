@@ -94,7 +94,7 @@ function Invoke-GuardWorker([string]$ScriptPath, [string]$WorkerResult, [int]$Ti
     $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
         (Quote-MeenthropicArgument $ScriptPath), '-Action', $Action, '-Result',
         (Quote-MeenthropicArgument $WorkerResult), '-Worker') + $AdditionalOptions
-    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $options -WindowStyle Hidden -PassThru
+    $process = Start-BackgroundPowerShell $options
     try {
         if (-not $process.WaitForExit($TimeoutMilliseconds)) {
             try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
@@ -117,14 +117,11 @@ function Start-ClaudeExitWatch {
         $leaseName = Get-GuardObjectName $ClaudeWatchEvent 'lease'
         if ($ready.WaitOne(0) -and (Test-GuardWatchLease $leaseName)) { return }
         [void]$ready.Reset()
-        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'))
-        $info.UseShellExecute = $false
-        $info.CreateNoWindow = $true
-        $info.Arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
+        $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
             (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'WatchClaude.ps1')), '-LauncherPid', $LauncherPid,
             '-LauncherStart', $LauncherStart, '-EnginePid', $EnginePid, '-EngineStart', $EngineStart,
-            '-WatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent)) -join ' '
-        $watch = [Diagnostics.Process]::Start($info)
+            '-WatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent))
+        $watch = Start-BackgroundPowerShell $options
         try {
             if (-not $ready.WaitOne(10000) -or $watch.HasExited -or -not (Test-GuardWatchLease $leaseName)) {
                 if (-not $watch.HasExited) { $watch.Kill() }

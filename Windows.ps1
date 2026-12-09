@@ -340,3 +340,11 @@ function Stop-MeenthropicClaude($Package, [switch]$IncludeCowork, [int]$SessionI
 function Quote-MeenthropicArgument([string]$Value) {
     '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
+
+function Start-BackgroundPowerShell([string[]]$Options) {
+    $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.Arguments = $Options -join ' '
+    [Diagnostics.Process]::Start($info)
+}

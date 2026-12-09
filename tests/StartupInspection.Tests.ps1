@@ -1,7 +1,7 @@
 ﻿$ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $PSScriptRoot
 $app = [IO.File]::ReadAllText((Join-Path $appRoot 'NativeApp.ps1'))
-$app = $app.Replace('$PSScriptRoot', '$appRoot') -replace '(?m)^\$timer\.Start\(\)\r?$', '' -replace '(?m)^\[void\]\$window\.ShowDialog\(\)\r?$', ''
+$app = $app.Replace('$PSScriptRoot', '$appRoot') -replace '(?m)^Start-MeenthropicWindow\r?$', ''
 . ([ScriptBlock]::Create($app))
 $ui.Transport.SelectedIndex = 0
 
@@ -99,9 +99,9 @@ $script:launched = $true
 $script:status = [pscustomobject]@{ Unlocked = $true; Logging = $true; Accepted = 2 }
 Assert-Banner Ready '#FF245437'
 if ($ui.Launch.IsEnabled) { throw 'The running Claude can be launched a second time.' }
-$ui.LockButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+$trayLock.PerformClick()
 Assert-Banner Error '#FF532C2B'
-if (-not $ui.Launch.IsEnabled -or $ui.BannerTitle.Text -notmatch 'заблокирована') {
+if (-not $ui.Launch.IsEnabled -or $ui.BannerTitle.Text -notmatch 'заблокирована' -or $tray.Text -notmatch 'заблокирована') {
     throw 'A manual network lock did not show the block and the resume action.'
 }
 $script:mockClaudeRunning = $false
@@ -126,8 +126,22 @@ $onClose = New-InspectionFixture ([DateTime]::UtcNow)
 $script:policy = $onClose
 $script:closed = $false
 $window.Add_Closed({ $script:closed = $true })
+$window.Show()
+$window.WindowState = [Windows.WindowState]::Minimized
+if ($window.IsVisible) { throw 'Minimize left the window visible.' }
+$trayOpen.PerformClick()
+if (-not $window.IsVisible -or $window.WindowState -ne 'Normal') { throw 'Open did not restore the window.' }
 $window.Close()
-if (-not $script:closed -or -not $onClose.Process.Killed -or -not $onClose.Process.Disposed) {
-    throw 'A pending read-only inspection blocked closing the window.'
+if ($script:closed -or $window.IsVisible -or $onClose.Process.Killed) {
+    throw 'The close button did not hide the window while leaving the inspection running.'
 }
-'Read-only inspection, WireGuard and Tailscale controls, retry, blocking, timeout, and window close passed.'
+$trayOpen.PerformClick()
+Stop-PolicyInspection
+Complete-AppExit
+if (-not $script:closed -or -not $onClose.Process.Killed -or -not $onClose.Process.Disposed) {
+    throw 'Exit did not close the window and clean up the read-only inspection.'
+}
+$tray.Dispose()
+$trayMenu.Dispose()
+$trayIcon.Dispose()
+'Read-only inspection, WireGuard and Tailscale controls, tray lock, minimize, restore and exit passed.'
