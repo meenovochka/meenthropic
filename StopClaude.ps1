@@ -1,7 +1,6 @@
-﻿param([Parameter(Mandatory = $true)][string]$Result)
-Set-StrictMode -Version Latest
+﻿Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'Windows.ps1')
+. ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('Windows.ps1')))
 
 try {
     $state = Stop-MeenthropicClaude (Get-ClaudePackage) -IncludeCowork
@@ -10,4 +9,4 @@ try {
 } catch {
     $data = @{ Stopped = $false; Error = $_.Exception.Message }
 }
-[IO.File]::WriteAllText($Result, ($data | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+$data | ConvertTo-Json -Compress

@@ -90,7 +90,7 @@ function Register-NetworkRecoveryTask($State, [string]$PolicySource) {
     }
     $parameters = @{
         TaskName = $State.Task; TaskPath = '\'; Description = $State.Description
-        Action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument (New-RecoveryTaskArguments $State $PolicySource)
+        Action = New-ScheduledTaskAction -Execute (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Argument (New-RecoveryTaskArguments $State $PolicySource)
         Trigger = @(
             (New-ScheduledTaskTrigger -AtStartup),
             (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval ([TimeSpan]::FromMinutes(1)))

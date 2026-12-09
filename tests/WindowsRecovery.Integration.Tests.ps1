@@ -61,12 +61,16 @@ function Assert-Restored {
 try {
     $engineCode = 'public static class MeenthropicIntegrationEngine { public static void Main() { System.Threading.Thread.Sleep(120000); } }'
     Add-Type -TypeDefinition $engineCode -OutputAssembly $fixtureProgram -OutputType ConsoleApplication
-    @'
+    $leaseFixture = @'
 param([string]$Name)
 $ErrorActionPreference = 'Stop'
-$event = [Threading.EventWaitHandle]::new($true, 'ManualReset', $Name)
+__LEASE_FUNCTION__
+$event = New-GuardWatchLease $Name
 try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
-'@ | Set-Content -LiteralPath $watchScript -Encoding ASCII
+'@
+    $leaseFixture.Replace('__LEASE_FUNCTION__', 'function New-GuardWatchLease {' +
+        (Get-Command New-GuardWatchLease -CommandType Function).Definition + '}') |
+        Set-Content -LiteralPath $watchScript -Encoding UTF8
     $watch = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-NonInteractive',
         '-File', (Quote-MeenthropicArgument $watchScript), '-Name', (Quote-MeenthropicArgument $state.Lease))
     $processes.Add($watch)

@@ -341,10 +341,14 @@ function Quote-MeenthropicArgument([string]$Value) {
     '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Start-BackgroundPowerShell([string[]]$Options) {
+function Start-BackgroundPowerShell([string[]]$Options, [switch]$CaptureOutput) {
     $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe'))
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.Arguments = $Options -join ' '
+    if ($CaptureOutput) {
+        $info.RedirectStandardOutput = $true
+        $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    }
     [Diagnostics.Process]::Start($info)
 }

@@ -21,8 +21,8 @@ try {
     $temporary = $output + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
 
     $files = @{}
-    foreach ($path in @('meenthropic.exe', 'bin/meenthropic-network.exe', 'NativeApp.ps1', 'NativeWindow.xaml',
-        'Windows.ps1', 'NetworkPolicy.ps1', 'NetworkRecovery.ps1', 'Guard.ps1', 'WatchClaude.ps1', 'StopClaude.ps1',
+    foreach ($path in @('meenthropic.exe', 'bin/meenthropic-network.exe', 'bin/meenthropic-guard.exe', 'NativeApp.ps1', 'NativeWindow.xaml',
+        'Windows.ps1', 'NetworkPolicy.ps1', 'Guard.ps1',
         'LocalApi.ps1', 'CleanReset.ps1', 'CleanReset.stores.json', 'assets/meenthropic.png', 'assets/meenthropic.ico',
         'README.md', 'START.md', 'docs/assets/gui.jpg', 'docs/assets/gui-protected.jpg', 'docs/assets/badges.svg')) {
         $files[$path] = Join-Path $PSScriptRoot $path
@@ -65,8 +65,12 @@ try {
         } finally { $zip.Dispose() }
         if ([IO.File]::Exists($output)) { [IO.File]::Replace($temporary, $output, [NullString]::Value) }
         else { [IO.File]::Move($temporary, $output) }
-    } finally { [IO.File]::Delete($temporary) }
-    Get-FileHash -LiteralPath $output -Algorithm SHA256
+    } finally {
+        [IO.File]::Delete($temporary)
+    }
+    $checksum = Get-FileHash -LiteralPath $output -Algorithm SHA256
+    [IO.File]::WriteAllText($output + '.sha256', "$($checksum.Hash)  $name.zip`n", [Text.Encoding]::ASCII)
+    $checksum
 } finally {
     $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $previousTarget
     Pop-Location

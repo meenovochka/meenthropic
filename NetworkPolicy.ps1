@@ -7,10 +7,31 @@ function Get-GuardObjectName([string]$WatchEvent, [string]$Suffix) {
     return 'Global\' + $WatchEvent.Substring('Local\'.Length) + '-' + $Suffix
 }
 
+function New-GuardWatchLease([string]$Name) {
+    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $systemAccount = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = [Security.AccessControl.EventWaitHandleSecurity]::new()
+    $acl.SetOwner($administrators)
+    foreach ($sid in $administrators, $systemAccount) {
+        $acl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($sid, 'FullControl', 'Allow'))
+    }
+    $created = $false
+    $lease = [Threading.EventWaitHandle]::new($true, 'ManualReset', $Name, [ref]$created, $acl)
+    if (-not $created) {
+        $lease.Dispose()
+        throw 'Имя наблюдателя уже занято.'
+    }
+    return $lease
+}
+
 function Test-GuardWatchLease([string]$Name) {
-    try { $lease = [Threading.EventWaitHandle]::OpenExisting($Name, [Security.AccessControl.EventWaitHandleRights]::Synchronize) }
+    try { $lease = [Threading.EventWaitHandle]::OpenExisting($Name, 'Synchronize, ReadPermissions') }
     catch [Threading.WaitHandleCannotBeOpenedException] { return $false }
-    try { return $lease.WaitOne(0) } finally { $lease.Dispose() }
+    catch [UnauthorizedAccessException] { return $false }
+    try {
+        $owner = $lease.GetAccessControl().GetOwner([Security.Principal.SecurityIdentifier])
+        return ($owner.Value -eq 'S-1-5-32-544' -and $lease.WaitOne(0))
+    } finally { $lease.Dispose() }
 }
 
 function Get-OwnedFirewall([string]$Store) {

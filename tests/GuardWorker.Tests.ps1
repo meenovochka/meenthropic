@@ -15,36 +15,41 @@ $workerFunction = $guardScript.Find({
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-worker-test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($temp)
 $fixture = Join-Path $temp 'fixture script.ps1'
-$result = Join-Path $temp 'result file.json'
 $entered = Join-Path $temp 'entered'
 $mutexName = 'Local\' + [IO.Path]::GetFileName($temp)
 $mutex = [Threading.Mutex]::new($false, $mutexName)
 try {
     @'
-param([string]$Action, [string]$Result, [switch]$Worker)
+param([string]$Action, [string]$Entered)
 $ErrorActionPreference = 'Stop'
-if (-not $Worker) { exit 1 }
 if ($Action -eq 'Arm') {
-    [IO.File]::WriteAllText($Result, '{"Armed":true,"HasRules":true,"Version":"test","Error":"","Verified":true}')
+    [Console]::WriteLine('{"Armed":true,"HasRules":true,"Version":"test","Error":"","Verified":true}')
     exit 0
 }
-$dir = Split-Path -Parent $Result
+$dir = Split-Path -Parent $Entered
 $mutex = [Threading.Mutex]::OpenExisting('Local\' + [IO.Path]::GetFileName($dir))
 [void]$mutex.WaitOne()
-[IO.File]::WriteAllText((Join-Path $dir 'entered'), [string]$PID)
+[IO.File]::WriteAllText($Entered, [string]$PID)
 Start-Sleep -Seconds 120
 '@ | Set-Content -LiteralPath $fixture -Encoding ASCII
 
-    $Action = 'Arm'
-    $report = Invoke-GuardWorker $fixture $result 8000
-    if (-not $report.Verified -or -not $report.Armed -or (Test-Path -LiteralPath $result)) {
-        throw 'The guard supervisor did not return the result and clean up its output file.'
+    function New-WorkerFixture([string]$Action) {
+        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'powershell.exe'))
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.Arguments = "-NoProfile -ExecutionPolicy RemoteSigned -File " + (Quote-MeenthropicArgument $fixture) +
+            " -Action $Action -Entered " + (Quote-MeenthropicArgument $entered)
+        $info
     }
 
-    $Action = 'Release'
+    $report = Invoke-GuardWorker (New-WorkerFixture 'Arm') 8000
+    if (-not $report.Verified -or -not $report.Armed) {
+        throw 'The guard supervisor did not read the result from redirected stdout.'
+    }
+
     $timedOut = $false
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    try { Invoke-GuardWorker $fixture $result 4000 | Out-Null }
+    try { Invoke-GuardWorker (New-WorkerFixture 'Release') 4000 | Out-Null }
     catch { $timedOut = $true }
     if (-not $timedOut -or $watch.Elapsed.TotalSeconds -gt 10 -or -not (Test-Path -LiteralPath $entered)) {
         throw 'The guard worker did not start and time out within the expected bound.'
@@ -57,7 +62,7 @@ Start-Sleep -Seconds 120
     $mutex.ReleaseMutex()
 } finally {
     $mutex.Dispose()
-    foreach ($file in @($fixture, $result, $entered)) { [IO.File]::Delete($file) }
+    foreach ($file in @($fixture, $entered)) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($temp)
 }
 'Guard worker result, timeout and mutex release passed.'

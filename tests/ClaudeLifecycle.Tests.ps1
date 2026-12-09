@@ -91,7 +91,16 @@ Start-Sleep -Seconds 120
         }
     } finally { $job.Dispose() }
 
-    Copy-Item -LiteralPath (Join-Path $appRoot 'WatchClaude.ps1') -Destination (Join-Path $temp 'WatchClaude.ps1')
+    $watchSource = [IO.File]::ReadAllText((Join-Path $appRoot 'WatchClaude.ps1'))
+    foreach ($scriptName in 'Windows.ps1', 'NetworkPolicy.ps1', 'Guard.ps1') {
+        $embeddedCall = "([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('$scriptName')))"
+        $watchSource = $watchSource.Replace($embeddedCall, "(Join-Path `$PSScriptRoot '$scriptName')")
+    }
+    # The fixture runs without elevation and uses a fake engine and a private mutex.
+    $watchSource = $watchSource.Replace('[void][Meenthropic.GuardHost]::VerifySession($launcher, $engine)', '')
+    $watchSource = $watchSource.Replace('New-GuardWatchLease (Get-GuardObjectName $WatchEvent ''lease'')',
+        '[Threading.EventWaitHandle]::new($true, ''ManualReset'', (Get-GuardObjectName $WatchEvent ''lease''))')
+    [IO.File]::WriteAllText((Join-Path $temp 'WatchClaude.ps1'), $watchSource, [Text.UTF8Encoding]::new($true))
     Copy-Item -LiteralPath (Join-Path $appRoot 'NetworkPolicy.ps1') -Destination (Join-Path $temp 'NetworkPolicy.ps1')
     @'
 function Get-ClaudePackage { return 'test-package' }
@@ -125,13 +134,14 @@ function Stop-MeenthropicClaude($Package, [switch]$IncludeCowork, [int]$SessionI
     [IO.File]::Delete((Join-Path $temp 'observed'))
     $scriptPath = Join-Path $temp 'WatchClaude.ps1'
     $isolatedMutex = 'Local\' + [IO.Path]::GetFileName($temp)
-    [IO.File]::WriteAllText($scriptPath, [IO.File]::ReadAllText($scriptPath).Replace('Global\meenthropic-native-session', $isolatedMutex))
+    [IO.File]::WriteAllText($scriptPath, [IO.File]::ReadAllText($scriptPath).Replace('Global\meenthropic-native-session', $isolatedMutex),
+        [Text.UTF8Encoding]::new($true))
     @'
 param([string]$Action, [switch]$Recovery)
 if ($Action -ne 'Release' -or -not $Recovery -or -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'observed')) -or
     -not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'job-stopped'))) { throw 'Cleanup must precede network recovery.' }
 [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'recovered'), $Action)
-[pscustomobject]@{ Verified = $true; HasRules = $false }
+@{ Verified = $true; HasRules = $false } | ConvertTo-Json -Compress
 '@ | Set-Content -LiteralPath (Join-Path $temp 'Guard.ps1') -Encoding ASCII
     [void][IO.Directory]::CreateDirectory($mockBin)
     $engineCode = 'public static class MeenthropicTestEngine { public static void Main() { System.Threading.Thread.Sleep(120000); } }'

@@ -12,7 +12,7 @@ function New-InspectionFixture([DateTime]$Started) {
     $process | Add-Member ScriptMethod Dispose { $this.Disposed = $true }
     [pscustomobject]@{
         Action = 'Inspect'; Process = $process; Started = $Started
-        Result = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-test-' + [guid]::NewGuid().ToString('N') + '.json')
+        Reply = $null
     }
 }
 
@@ -39,6 +39,17 @@ if ($script:policy -or -not $pending.Process.Killed -or -not $pending.Process.Di
     throw 'An expired inspection was not stopped and cleared.'
 }
 if (-not $ui.Connect.IsEnabled) { throw 'The timed-out inspection left the window disabled.' }
+
+$inspection = New-InspectionFixture ([DateTime]::UtcNow)
+$inspection.Process.HasExited = $true
+$inspection.Process | Add-Member NoteProperty ExitCode 0
+$response = [Threading.Tasks.Task]::FromResult('{"Verified":true,"Armed":true,"HasRules":true,"Version":"1.0.0.0","Error":""}')
+$inspection | Add-Member NoteProperty Output $response
+$script:policy = $inspection
+Read-Policy
+if (-not $script:guard.HasRules -or $script:guard.Armed -or $ui.Launch.IsEnabled) {
+    throw 'The read-only inspection was treated as affirmative authorization to launch Claude.'
+}
 
 $script:engine = [pscustomobject]@{}
 $script:guard = [pscustomobject]@{ Armed = $false; HasRules = $true }

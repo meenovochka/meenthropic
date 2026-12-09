@@ -7,8 +7,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'Windows.ps1')
-. (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
+. ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('Windows.ps1')))
+. ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('NetworkPolicy.ps1')))
 
 $launcher = Get-Process -Id $LauncherPid
 $engine = $null
@@ -23,12 +23,12 @@ try {
     if ($EnginePid) {
         $engine = Get-Process -Id $EnginePid
         [void]$engine.Handle
-        if ($engine.HasExited -or $engine.StartTime.ToUniversalTime().Ticks -ne $EngineStart -or
-            $engine.Path -ne (Join-Path $PSScriptRoot 'bin\meenthropic-network.exe')) { exit 1 }
+        if ($engine.HasExited -or $engine.StartTime.ToUniversalTime().Ticks -ne $EngineStart) { exit 1 }
+        [void][Meenthropic.GuardHost]::VerifySession($launcher, $engine)
         $mutex = [Threading.Mutex]::new($false, 'Global\meenthropic-native-session')
         try { $sessionOwned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $sessionOwned = $true }
         if (-not $sessionOwned) { exit 1 }
-        $lease = [Threading.EventWaitHandle]::new($true, 'ManualReset', (Get-GuardObjectName $WatchEvent 'lease'))
+        $lease = New-GuardWatchLease (Get-GuardObjectName $WatchEvent 'lease')
     }
     $active = [Threading.EventWaitHandle]::OpenExisting($WatchEvent)
     try {
@@ -48,7 +48,8 @@ try {
             if ($engine) {
                 # Release waits for an in-flight Arm and rechecks clients before lifting the firewall.
                 for ($attempt = 0; $attempt -lt 3; $attempt++) {
-                    $state = & (Join-Path $PSScriptRoot 'Guard.ps1') -Action Release -Recovery
+                    $state = & ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('Guard.ps1'))) -Action Release -Recovery |
+                        ConvertFrom-Json
                     if ($state.Verified -and -not $state.HasRules) { break }
                     Start-Sleep -Milliseconds 500
                 }

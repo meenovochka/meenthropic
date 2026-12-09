@@ -1,6 +1,5 @@
 ﻿param(
     [ValidateSet('Inspect', 'Arm', 'Release')][string]$Action = 'Inspect',
-    [string]$Result = '',
     [switch]$Worker,
     [switch]$Recovery,
     [int]$LauncherPid,
@@ -11,9 +10,17 @@
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'Windows.ps1')
-. (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
-. (Join-Path $PSScriptRoot 'NetworkRecovery.ps1')
+$embedded = $null -ne ('Meenthropic.GuardHost' -as [type])
+if ($embedded) {
+    . ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('Windows.ps1')))
+    . ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('NetworkPolicy.ps1')))
+    . ([scriptblock]::Create([Meenthropic.GuardHost]::ReadScript('NetworkRecovery.ps1')))
+} else {
+    if ($Action -ne 'Inspect') { throw 'Управление правилами доступно через установленный meenthropic-guard.exe.' }
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    . (Join-Path $PSScriptRoot 'Windows.ps1')
+    . (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
+}
 
 $outsideLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 
@@ -90,25 +97,33 @@ function Assert-Administrator {
     }
 }
 
-function Invoke-GuardWorker([string]$ScriptPath, [string]$WorkerResult, [int]$TimeoutMilliseconds = 60000, [string[]]$AdditionalOptions = @()) {
-    $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
-        (Quote-MeenthropicArgument $ScriptPath), '-Action', $Action, '-Result',
-        (Quote-MeenthropicArgument $WorkerResult), '-Worker') + $AdditionalOptions
-    $process = Start-BackgroundPowerShell $options
+function Invoke-GuardWorker([Diagnostics.ProcessStartInfo]$Info, [int]$TimeoutMilliseconds = 60000) {
+    $Info.RedirectStandardOutput = $true
+    $Info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $process = [Diagnostics.Process]::Start($Info)
     try {
+        $response = $process.StandardOutput.ReadToEndAsync()
         if (-not $process.WaitForExit($TimeoutMilliseconds)) {
             try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
             if (-not $process.WaitForExit(3000)) { throw 'Windows ещё завершает операцию с сетевыми правилами. Повторите позже.' }
             throw 'Windows не ответила за отведённое время. Операция остановлена. Повторите подготовку подключения или завершите защиту.'
         }
-        if ($process.ExitCode -ne 0 -or -not [IO.File]::Exists($WorkerResult)) {
+        if ($process.ExitCode -ne 0 -or -not $response.Wait(1000) -or -not $response.Result) {
             throw 'Windows не подтвердила состояние сетевых правил.'
         }
-        [IO.File]::ReadAllText($WorkerResult) | ConvertFrom-Json
+        $response.Result | ConvertFrom-Json
     } finally {
         $process.Dispose()
-        [IO.File]::Delete($WorkerResult)
     }
+}
+
+function New-GuardChild([string[]]$Options) {
+    $info = [Diagnostics.ProcessStartInfo]::new([Meenthropic.InstalledGuard]::Path)
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WorkingDirectory = [Environment]::SystemDirectory
+    $info.Arguments = $Options -join ' '
+    $info
 }
 
 function Start-ClaudeExitWatch {
@@ -117,11 +132,8 @@ function Start-ClaudeExitWatch {
         $leaseName = Get-GuardObjectName $ClaudeWatchEvent 'lease'
         if ($ready.WaitOne(0) -and (Test-GuardWatchLease $leaseName)) { return }
         [void]$ready.Reset()
-        $options = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
-            (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'WatchClaude.ps1')), '-LauncherPid', $LauncherPid,
-            '-LauncherStart', $LauncherStart, '-EnginePid', $EnginePid, '-EngineStart', $EngineStart,
-            '-WatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent))
-        $watch = Start-BackgroundPowerShell $options
+        $options = @('--watch', $LauncherPid, $LauncherStart, $EnginePid, $EngineStart, $ClaudeWatchEvent)
+        $watch = [Diagnostics.Process]::Start((New-GuardChild $options))
         try {
             if (-not $ready.WaitOne(10000) -or $watch.HasExited -or -not (Test-GuardWatchLease $leaseName)) {
                 if (-not $watch.HasExited) { $watch.Kill() }
@@ -157,11 +169,20 @@ function Invoke-Guard {
         if (-not $LauncherPid -or -not $EnginePid -or -not $ClaudeWatchEvent) {
             throw 'Подготовьте подключение через окно meenthropic.'
         }
+        $launcher = Get-GuardProcessIdentity $LauncherPid $LauncherStart
+        $engine = Get-GuardProcessIdentity $EnginePid $EngineStart
+        try {
+            if (-not $launcher -or -not $engine) { throw 'Лаунчер или сетевое ядро завершились.' }
+            $enginePath = [Meenthropic.GuardHost]::VerifySession($launcher, $engine)
+        } finally {
+            if ($launcher) { $launcher.Dispose() }
+            if ($engine) { $engine.Dispose() }
+        }
         $state = [pscustomobject]@{
             Task = $recoveryTask; Description = $recoveryTag + $ClaudeWatchEvent
             Lease = Get-GuardObjectName $ClaudeWatchEvent 'lease'; Job = Get-GuardObjectName $ClaudeWatchEvent 'job'
             LauncherPid = $LauncherPid; LauncherStart = $LauncherStart; EnginePid = $EnginePid; EngineStart = $EngineStart
-            EnginePath = Join-Path $PSScriptRoot 'bin\meenthropic-network.exe'
+            EnginePath = $enginePath
         }
         if (-not (Test-RecoverySessionAlive $state)) { throw 'Лаунчер, сетевое ядро или наблюдатель завершились до установки правил.' }
         if (Test-ClaudeRunning) { throw 'Полностью завершите Claude Desktop, включая значок в трее.' }
@@ -174,7 +195,7 @@ function Invoke-Guard {
         if (-not $alreadyArmed -and (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count)) {
             throw 'На ПК уже настроена политика NRPT. meenthropic не будет изменять её автоматически.'
         }
-        Register-NetworkRecoveryTask $state ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'NetworkPolicy.ps1')))
+        Register-NetworkRecoveryTask $state ([Meenthropic.GuardHost]::ReadScript('NetworkPolicy.ps1'))
         if ($alreadyArmed) { return $armed }
         $created = [Collections.Generic.List[string]]::new()
         $dnsAdded = $false
@@ -210,22 +231,21 @@ try {
     if ($Action -ne 'Inspect') { Assert-Administrator }
     if ($Action -ne 'Inspect' -and -not $Worker) {
         $extra = @()
-        if ($Recovery) { $extra = @('-Recovery') }
+        if ($Recovery) { $extra = @('Recovery') }
         if ($Action -eq 'Arm' -and $ClaudeWatchEvent) {
             Start-ClaudeExitWatch
-            $extra = @('-LauncherPid', $LauncherPid, '-LauncherStart', $LauncherStart, '-EnginePid', $EnginePid, '-EngineStart', $EngineStart,
-                '-ClaudeWatchEvent', (Quote-MeenthropicArgument $ClaudeWatchEvent))
+            $extra = @($LauncherPid, $LauncherStart, $EnginePid, $EngineStart, $ClaudeWatchEvent)
         }
-        $workerResult = Join-Path ([IO.Path]::GetTempPath()) ('meenthropic-guard-' + [guid]::NewGuid().ToString('N') + '.json')
+        $workerInfo = New-GuardChild (@('--worker', $Action) + $extra)
         if ($Recovery -or (Test-GuardSessionOwner)) {
-            $resultData = Invoke-GuardWorker $PSCommandPath $workerResult -AdditionalOptions $extra
+            $resultData = Invoke-GuardWorker $workerInfo
         } else {
             $session = [Threading.Mutex]::new($false, 'Global\meenthropic-native-session')
             $available = $false
             try {
                 try { $available = $session.WaitOne(0) } catch [Threading.AbandonedMutexException] { $available = $true }
                 if (-not $available) { throw 'Защита используется другим окном meenthropic или ещё восстанавливается.' }
-                $resultData = Invoke-GuardWorker $PSCommandPath $workerResult -AdditionalOptions $extra
+                $resultData = Invoke-GuardWorker $workerInfo
             } finally {
                 if ($available) { $session.ReleaseMutex() }
                 $session.Dispose()
@@ -238,5 +258,4 @@ try {
 } catch {
     $resultData = [ordered]@{ Armed = $false; HasRules = $true; Version = ''; Error = $_.Exception.Message; Verified = $false }
 }
-if ($Result) { [IO.File]::WriteAllText($Result, ($resultData | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false)) }
-else { [pscustomobject]$resultData }
+$resultData | ConvertTo-Json -Compress

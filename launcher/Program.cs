@@ -6,13 +6,13 @@ using System.Management.Automation.Runspaces;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
-using System.Text;
 using System.Threading;
+using Meenthropic;
 
 [assembly: AssemblyTitle("meenthropic")]
 [assembly: AssemblyProduct("meenthropic")]
 [assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("v0.1.0-beta.1")]
+[assembly: AssemblyInformationalVersion("v0.1.0-beta.2")]
 
 internal static class Program
 {
@@ -25,11 +25,9 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        bool helper = args.Length > 0;
+        if (args.Length > 0 || InstalledGuard.IsAdministrator()) return 2;
         try
         {
-            if (helper) return RunHelper(args);
-
             string name = @"Local\meenthropic-" + WindowsIdentity.GetCurrent().User.Value;
             using (var activation = new EventWaitHandle(false, EventResetMode.AutoReset, name + "-activate"))
             using (var instance = new Mutex(false, name + "-instance"))
@@ -52,9 +50,8 @@ internal static class Program
         catch (Exception error)
         {
             WriteError(error);
-            if (!helper)
-                MessageBox(IntPtr.Zero, "Не удалось запустить meenthropic.\n\n" + error.Message +
-                    "\n\nЖурнал: %LOCALAPPDATA%\\meenthropic\\logs\\launcher.log", "meenthropic", 0x10);
+            MessageBox(IntPtr.Zero, "Не удалось запустить meenthropic.\n\n" + error.Message +
+                "\n\nЖурнал: %LOCALAPPDATA%\\meenthropic\\logs\\launcher.log", "meenthropic", 0x10);
             return 1;
         }
     }
@@ -75,38 +72,6 @@ internal static class Program
             shell.Invoke();
             if (shell.Streams.Error.Count > 0) throw new InvalidOperationException(shell.Streams.Error[0].ToString());
         }
-    }
-
-    private static int RunHelper(string[] args)
-    {
-        if (args[0] != "--guard" && args[0] != "--stop-claude") return 2;
-        string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
-            args[0] == "--guard" ? "Guard.ps1" : "StopClaude.ps1");
-        string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-        var arguments = new StringBuilder("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ");
-        arguments.Append(Quote(script));
-        for (int i = 1; i < args.Length; i++) arguments.Append(' ').Append(Quote(args[i]));
-
-        using (Process child = Process.Start(new ProcessStartInfo(powershell, arguments.ToString()) {
-            UseShellExecute = false, CreateNoWindow = true
-        }))
-        {
-            child.WaitForExit();
-            return child.ExitCode;
-        }
-    }
-
-    private static string Quote(string value)
-    {
-        var result = new StringBuilder("\"");
-        int slashes = 0;
-        foreach (char character in value)
-        {
-            if (character == '\\') { slashes++; continue; }
-            result.Append('\\', character == '"' ? 2 * slashes + 1 : slashes).Append(character);
-            slashes = 0;
-        }
-        return result.Append('\\', 2 * slashes).Append('"').ToString();
     }
 
     private static void WriteError(Exception error)

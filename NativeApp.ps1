@@ -22,7 +22,6 @@ $configPath = Join-Path $configDir 'native.json'
 $logDirectory = Join-Path $configDir 'logs'
 $connectionLog = Join-Path $logDirectory 'connections.jsonl'
 $binary = Join-Path $PSScriptRoot 'bin\meenthropic-network.exe'
-$launcher = Join-Path $PSScriptRoot 'meenthropic.exe'
 $iconFile = Join-Path $PSScriptRoot 'assets\meenthropic.ico'
 $window.Icon = [Windows.Media.Imaging.BitmapFrame]::Create([uri]$iconFile)
 $window.FindName('BrandLogo').Source = [Windows.Media.Imaging.BitmapImage]::new([uri](Join-Path $PSScriptRoot 'assets\meenthropic.png'))
@@ -282,19 +281,31 @@ function Stop-PolicyInspection {
     try {
         if (-not $job.Process.HasExited) { $job.Process.Kill(); [void]$job.Process.WaitForExit(250) }
     } catch { }
-    finally {
-        Remove-Item -LiteralPath $job.Result -ErrorAction SilentlyContinue
-        $job.Process.Dispose()
+    finally { $job.Process.Dispose() }
+}
+
+function Start-GuardRequest([string[]]$Options) {
+    $helper = [Meenthropic.InstalledGuard]::Verify()
+    $reply = [Meenthropic.GuardReply]::new()
+    try {
+        $process = Start-Process -FilePath $helper -WorkingDirectory ([Environment]::SystemDirectory) -Verb RunAs -PassThru `
+            -ArgumentList (@('--reply', $reply.Name, $PID) + $Options)
+        return [pscustomobject]@{ Process = $process; Reply = $reply; Action = $Options[0] }
+    } catch {
+        $reply.Dispose()
+        throw
     }
+}
+
+function Read-GuardReply($Request) {
+    if ($Request.Process.ExitCode -ne 0) { throw 'Административный компонент не подтвердил операцию.' }
+    $Request.Reply.Read($Request.Process.Id) | ConvertFrom-Json
 }
 
 function Invoke-Policy([string]$Action) {
     if ($Action -ne 'Inspect') { Stop-PolicyInspection }
     if ($script:policy) { throw 'Изменение сетевых правил уже выполняется.' }
-    [void][IO.Directory]::CreateDirectory($configDir)
-    $resultPath = Join-Path $configDir ('guard-' + [guid]::NewGuid().ToString('N') + '.json')
-    $options = @('-Action', $Action, '-Result',
-        (Quote-MeenthropicArgument $resultPath))
+    $options = @($Action)
     if ($Action -eq 'Arm') {
         if ($script:claudeWatchEngine -ne $script:engine) {
             if ($script:claudeWatchActive) { $script:claudeWatchActive.Dispose(); $script:claudeWatchReady.Dispose() }
@@ -303,19 +314,19 @@ function Invoke-Policy([string]$Action) {
             $script:claudeWatchReady = [Threading.EventWaitHandle]::new($false, 'ManualReset', $script:claudeWatchName + '-ready')
             $script:claudeWatchEngine = $script:engine
         }
-        $options += @('-LauncherPid', $PID, '-LauncherStart', [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks,
-            '-EnginePid', $script:engine.Process.Id, '-EngineStart', $script:engine.Process.StartTime.ToUniversalTime().Ticks,
-            '-ClaudeWatchEvent', (Quote-MeenthropicArgument $script:claudeWatchName))
+        $options += @($PID, [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks,
+            $script:engine.Process.Id, $script:engine.Process.StartTime.ToUniversalTime().Ticks, $script:claudeWatchName)
     } elseif ($Action -eq 'Release' -and $script:claudeWatchName) {
-        $options += @('-ClaudeWatchEvent', (Quote-MeenthropicArgument $script:claudeWatchName))
+        $options += $script:claudeWatchName
     }
-    $process = if ($Action -eq 'Inspect') {
-        Start-BackgroundPowerShell (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
-            (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'Guard.ps1'))) + $options)
+    if ($Action -eq 'Inspect') {
+        $process = Start-BackgroundPowerShell @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned', '-File',
+            (Quote-MeenthropicArgument (Join-Path $PSScriptRoot 'Guard.ps1')), '-Action', 'Inspect') -CaptureOutput
+        $script:policy = [pscustomobject]@{ Action = $Action; Process = $process; Reply = $null
+            Output = $process.StandardOutput.ReadToEndAsync(); Started = [DateTime]::UtcNow }
     } else {
-        Start-Process -FilePath $launcher -ArgumentList (@('--guard') + $options) -Verb RunAs -PassThru
+        $script:policy = Start-GuardRequest $options
     }
-    $script:policy = [pscustomobject]@{ Action = $Action; Process = $process; Result = $resultPath; Started = [DateTime]::UtcNow }
     Update-View
 }
 
@@ -346,16 +357,28 @@ function Read-Policy {
     $job = $script:policy
     $script:policy = $null
     try {
-        if (-not (Test-Path -LiteralPath $job.Result -PathType Leaf)) { throw 'Windows не подтвердила состояние сетевых правил.' }
-        $script:guard = Get-Content -LiteralPath $job.Result -Raw -Encoding UTF8 | ConvertFrom-Json
-        if (-not $script:guard.Verified) { throw $script:guard.Error }
+        $result = if ($job.Action -eq 'Inspect') {
+            if ($job.Process.ExitCode -ne 0 -or -not $job.Output.Wait(250)) { throw 'Стартовая проверка Windows не завершилась.' }
+            $job.Output.Result | ConvertFrom-Json
+        } else { Read-GuardReply $job }
+        if ($result.Verified -isnot [bool] -or $result.Armed -isnot [bool] -or $result.HasRules -isnot [bool]) {
+            throw 'Windows вернула некорректное состояние сетевых правил.'
+        }
+        if (-not $result.Verified) { throw $result.Error }
+        if ($job.Action -eq 'Inspect') {
+            # Inspection runs without elevation and only reports whether previous rules need attention.
+            $result.Armed = $false
+        }
+        $script:guard = $result
         if ($job.Action -eq 'Arm') {
-            if (-not $script:guard.Armed) { throw 'Защита Windows не подтверждена.' }
+            if (-not $result.Armed -or -not $result.HasRules -or $result.Version -notmatch '^\d+(\.\d+){3}$') {
+                throw 'Защита Windows не подтверждена.'
+            }
             $script:tailscaleArmed = $ui.Transport.SelectedIndex -eq 1
             $ui.Message.Text = 'Правила установлены. Проверяю DNS Windows и HTTPS через выбранный туннель.'
             Start-Probe
         } elseif ($job.Action -eq 'Release') {
-            if ($script:guard.HasRules) { throw 'Остались правила meenthropic. Восстановление не подтверждено.' }
+            if ($result.Armed -or $result.HasRules) { throw 'Остались правила meenthropic. Восстановление не подтверждено.' }
             if ($script:claudeWatchActive) { [void]$script:claudeWatchActive.Reset() }
             Stop-Engine
             $script:connectionFailed = $false
@@ -367,11 +390,15 @@ function Read-Policy {
             $ui.Message.Text = 'Сетевое ядро остановлено. DNS и правила Windows восстановлены.'
         }
     } catch {
-        if ($job.Action -eq 'Arm' -and (-not $script:guard -or -not $script:guard.HasRules)) { Stop-Engine }
+        if ($job.Action -eq 'Arm' -or $job.Action -eq 'Release') {
+            $script:checked = $null
+            $script:guard = [pscustomobject]@{ Armed = $false; HasRules = $true }
+            if ($job.Action -eq 'Arm') { try { Lock-Client } catch { } }
+        }
         if ($job.Action -ne 'Inspect') { $script:connectionFailed = $true }
         if ($script:exiting) { Cancel-AppExit $_.Exception.Message } else { $ui.Message.Text = $_.Exception.Message }
     } finally {
-        if (Test-Path -LiteralPath $job.Result -PathType Leaf) { [IO.File]::Delete($job.Result) }
+        if ($job.Reply) { $job.Reply.Dispose() }
         $job.Process.Dispose()
         Update-View
     }
@@ -401,11 +428,7 @@ function Read-Probe {
 }
 
 function Invoke-ClaudeTermination {
-    [void][IO.Directory]::CreateDirectory($configDir)
-    $resultPath = Join-Path $configDir ('stop-' + [guid]::NewGuid().ToString('N') + '.json')
-    $options = @('--stop-claude', '-Result', (Quote-MeenthropicArgument $resultPath))
-    $process = Start-Process -FilePath $launcher -ArgumentList $options -Verb RunAs -PassThru
-    $script:stopJob = [pscustomobject]@{ Process = $process; Result = $resultPath }
+    $script:stopJob = Start-GuardRequest @('StopClaude')
 }
 
 function Read-ClaudeTermination {
@@ -413,8 +436,8 @@ function Read-ClaudeTermination {
     $job = $script:stopJob
     $script:stopJob = $null
     try {
-        if (-not (Test-Path -LiteralPath $job.Result -PathType Leaf)) { throw 'Windows не подтвердила завершение Claude.' }
-        $stopped = Get-Content -LiteralPath $job.Result -Raw -Encoding UTF8 | ConvertFrom-Json
+        $stopped = Read-GuardReply $job
+        if ($stopped.Stopped -isnot [bool]) { throw 'Windows вернула некорректный статус Claude.' }
         if (-not $stopped.Stopped) { throw $stopped.Error }
         $script:launched = $false
         $ui.Message.Text = 'Claude Desktop и служба Cowork остановлены.'
@@ -423,7 +446,7 @@ function Read-ClaudeTermination {
         if ($script:exiting) { Cancel-AppExit $_.Exception.Message } else { $ui.Message.Text = $_.Exception.Message }
     }
     finally {
-        if (Test-Path -LiteralPath $job.Result -PathType Leaf) { [IO.File]::Delete($job.Result) }
+        $job.Reply.Dispose()
         $job.Process.Dispose()
     }
 }
