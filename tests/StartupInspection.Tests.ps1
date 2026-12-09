@@ -3,6 +3,7 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 $app = [IO.File]::ReadAllText((Join-Path $appRoot 'NativeApp.ps1'))
 $app = $app.Replace('$PSScriptRoot', '$appRoot') -replace '(?m)^\$timer\.Start\(\)\r?$', '' -replace '(?m)^\[void\]\$window\.ShowDialog\(\)\r?$', ''
 . ([ScriptBlock]::Create($app))
+$ui.Transport.SelectedIndex = 0
 
 function New-InspectionFixture([DateTime]$Started) {
     $process = [pscustomobject]@{ HasExited = $false; Killed = $false; Disposed = $false }
@@ -106,6 +107,21 @@ if (-not $ui.Launch.IsEnabled -or $ui.BannerTitle.Text -notmatch 'заблоки
 $script:mockClaudeRunning = $false
 $script:engine = $null
 
+$script:guard = $null
+$ui.Transport.SelectedIndex = 1
+if (-not $ui.Connect.IsEnabled -or $ui.Connect.Content -ne 'Запустить Tailscale' -or $ui.WireGuardOptions.Visibility -ne 'Collapsed') {
+    throw 'Selecting Tailscale did not show the embedded-node startup action.'
+}
+$script:engine = [pscustomobject]@{}
+$script:tailscaleState = [pscustomobject]@{ State = 'NeedsLogin'; Ready = $false; Nodes = @(); Selected = '' }
+Update-View
+if ($ui.TailscaleLogin.Visibility -ne 'Visible' -or $ui.Connect.IsEnabled -or $ui.Launch.IsEnabled) {
+    throw 'Tailscale enabled the protected session before login and exit selection.'
+}
+$script:engine = $null
+$script:tailscaleState = $null
+$ui.Transport.SelectedIndex = 0
+
 $onClose = New-InspectionFixture ([DateTime]::UtcNow)
 $script:policy = $onClose
 $script:closed = $false
@@ -114,4 +130,4 @@ $window.Close()
 if (-not $script:closed -or -not $onClose.Process.Killed -or -not $onClose.Process.Disposed) {
     throw 'A pending read-only inspection blocked closing the window.'
 }
-'Read-only inspection and connection banner: controls, colors, retry, blocking, timeout, and window close passed.'
+'Read-only inspection, WireGuard and Tailscale controls, retry, blocking, timeout, and window close passed.'

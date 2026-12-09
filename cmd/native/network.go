@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"meenthropic/internal/dnsname"
+	tailtransport "meenthropic/internal/tailscale"
 
 	"github.com/miekg/dns"
 )
@@ -30,6 +31,7 @@ type outbound interface {
 
 type runtime struct {
 	stack         outbound
+	tailscale     *tailtransport.Transport
 	route         string
 	resolvers     []netip.Addr
 	mu            sync.Mutex
@@ -41,6 +43,15 @@ type runtime struct {
 	verifiedProbe string
 	log           *connectionLog
 	nextConn      atomic.Uint64
+}
+
+func (r *runtime) invalidateTransport() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.probeDNS, r.verifiedProbe = "", ""
+	r.probeSeen = false
+	r.verified = time.Time{}
+	r.disableLocked()
 }
 
 func (r *runtime) enableLocked() {
@@ -144,9 +155,9 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		if s.ctx.Err() != nil {
 			reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
 		} else if timedOut {
-			reject(http.StatusBadGateway, "dial_timeout", "WireGuard destination unavailable")
+			reject(http.StatusBadGateway, "dial_timeout", "tunnel destination unavailable")
 		} else {
-			reject(http.StatusBadGateway, "dial_failed", "WireGuard destination unavailable")
+			reject(http.StatusBadGateway, "dial_failed", "tunnel destination unavailable")
 		}
 		return
 	}
@@ -303,13 +314,17 @@ func (r *runtime) checkHTTPS(ctx context.Context) (int, error) {
 		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://claude.ai/", nil)
+	endpoint := "https://claude.ai/"
+	if r.tailscale != nil {
+		endpoint = "https://example.com/"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
 	if err != nil {
 		return 0, err
 	}
 	response, err := client.Do(req)
 	if err != nil {
-		return 0, errors.New("HTTPS over WireGuard unavailable")
+		return 0, errors.New("HTTPS over the selected tunnel is unavailable")
 	}
 	defer response.Body.Close()
 	return response.StatusCode, nil

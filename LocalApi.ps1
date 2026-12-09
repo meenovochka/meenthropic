@@ -26,5 +26,5 @@ function Invoke-ProtectedProbe($Registration) {
     $status = Invoke-LocalApi $Registration
     if (-not $status.DNS) { throw 'Системный DNS не подтвердил маршрут через meenthropic.' }
     try { Invoke-LocalApi $Registration verify POST 15000 }
-    catch { throw 'Через WireGuard доступен DNS, но HTTPS-проверка Claude не прошла.' }
+    catch { throw 'DNS через туннель доступен, но HTTPS-проверка не прошла.' }
 }

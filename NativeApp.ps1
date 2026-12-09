@@ -11,7 +11,8 @@ try { $window = [Windows.Markup.XamlReader]::Load($reader) } finally { $reader.D
 $ui = @{}
 foreach ($name in @('LockButton', 'Browse', 'ProfilePath', 'Connect', 'Release', 'GuardStatus', 'DnsStatus',
     'HttpsStatus', 'ClaudeStatus', 'ProxyStatus', 'ConnectStatus', 'Message', 'Probe', 'Launch', 'Terminate', 'OpenLog',
-    'ConnectionBanner', 'BannerTitle', 'BannerDescription', 'BannerIcon', 'CleanReset')) {
+    'ConnectionBanner', 'BannerTitle', 'BannerDescription', 'BannerIcon', 'CleanReset', 'Transport', 'BannerLabel',
+    'WireGuardOptions', 'TailscaleOptions', 'ExitNode', 'TailscaleLogin', 'TailscaleStatus')) {
     $ui[$name] = $window.FindName($name)
 }
 
@@ -39,12 +40,17 @@ $script:claudeWatchActive = $null
 $script:claudeWatchReady = $null
 $script:claudeWatchEngine = $null
 $script:recoveringNetwork = $null
+$script:tailscaleState = $null
+$script:tailscaleArmed = $false
+$script:exitOptions = ''
+$script:loginPending = $false
 try { $script:claudePackage = Get-ClaudePackage } catch { }
 
 if (Test-Path -LiteralPath $configPath -PathType Leaf) {
     try {
         $stored = Get-Content -LiteralPath $configPath -Encoding UTF8 -Raw | ConvertFrom-Json
-        $ui.ProfilePath.Text = [string]$stored.Profile
+        if ($stored.PSObject.Properties['Profile']) { $ui.ProfilePath.Text = [string]$stored.Profile }
+        if ($stored.PSObject.Properties['Transport'] -and $stored.Transport -eq 'tailscale') { $ui.Transport.SelectedIndex = 1 }
     } catch { $ui.Message.Text = 'Выберите профиль WireGuard заново.' }
 }
 
@@ -52,23 +58,47 @@ function Update-View {
     $changingPolicy = $script:policy -and $script:policy.Action -ne 'Inspect'
     $busy = $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or $null -ne $script:stopJob
     $running = $null -ne $script:engine
-    $armed = $script:guard -and $script:guard.Armed
+    $usingTailscale = $ui.Transport.SelectedIndex -eq 1
+    $tail = $script:tailscaleState
+    $armed = $script:guard -and $script:guard.Armed -and (-not $usingTailscale -or $script:tailscaleArmed)
     $active = $script:status -and $script:status.Unlocked
     $claudeState = Get-ClaudeDesktopState $script:claudePackage
     $claude = $claudeState.DesktopRunning
-    $protected = $armed -and $running -and $script:checked
+    $tailReady = $tail -and $tail.Ready
+    $protected = $armed -and $running -and $script:checked -and (-not $usingTailscale -or $tailReady)
     $ready = $protected -and -not $busy
-    $hasProfile = -not [string]::IsNullOrWhiteSpace($ui.ProfilePath.Text)
+    $selectedExit = [string]$ui.ExitNode.SelectedValue
+    $canSelectExit = $tail -and @($tail.Nodes | Where-Object { $_ -and $_.ID -eq $selectedExit -and $_.Online }).Count -gt 0
+    $hasProfile = if ($usingTailscale) { -not $running -or $canSelectExit } else { -not [string]::IsNullOrWhiteSpace($ui.ProfilePath.Text) }
     $hasRules = $script:guard -and $script:guard.HasRules
     $blocked = $script:manuallyBlocked -and -not $active
     $checking = $script:startingConnection -or $changingPolicy -or ($script:probe -and -not $protected)
-    $canProbe = $armed -and $running -and -not $busy -and -not $script:probe
+    $canProbe = $armed -and $running -and -not $busy -and -not $script:probe -and (-not $usingTailscale -or $tailReady)
     $retryProbe = $armed -and $running -and -not $protected
     $ui.ProfilePath.IsEnabled = -not $running -and -not $busy
     $ui.Browse.IsEnabled = $ui.ProfilePath.IsEnabled
+    $ui.Transport.IsEnabled = -not $running -and -not $busy
+    $ui.BannerLabel.Text = if ($usingTailscale) { 'Tailscale' } else { 'WireGuard' }
+    $ui.WireGuardOptions.Visibility = if ($usingTailscale) { 'Collapsed' } else { 'Visible' }
+    $ui.TailscaleOptions.Visibility = if ($usingTailscale) { 'Visible' } else { 'Collapsed' }
+    $ui.ExitNode.IsEnabled = $running -and -not $busy -and -not $armed -and $tail -and @($tail.Nodes | Where-Object { $_ }).Count -gt 0
+    $needLogin = $tail -and $tail.State -in @('NeedsLogin', 'Stopped')
+    $ui.TailscaleLogin.Visibility = if ($needLogin) { 'Visible' } else { 'Collapsed' }
+    $ui.TailscaleLogin.IsEnabled = -not $busy -and -not $armed
+    $ui.TailscaleStatus.Text = if (-not $running) { 'Запустите встроенный узел, чтобы войти и выбрать Exit Node.' }
+        elseif (-not $tail -or $tail.State -in @('NoState', 'Starting')) { 'Запускаем встроенный узел…' }
+        elseif ($needLogin -and $armed) { 'Завершите защиту перед повторным входом.' }
+        elseif ($needLogin) { 'Войдите в аккаунт, которому открыт доступ к Exit Node.' }
+        elseif ($tail.State -eq 'NeedsMachineAuth') { 'Узел ожидает одобрения в Tailscale.' }
+        elseif ($tail.State -ne 'Running') { 'Встроенный узел недоступен.' }
+        elseif ($tailReady) { 'Exit Node выбран.' }
+        elseif ($tail.Selected) { 'Выбранный Exit Node недоступен или подключается.' }
+        elseif (-not @($tail.Nodes | Where-Object { $_ }).Count) { 'Доступных Exit Node нет.' }
+        else { 'Выберите Exit Node.' }
     $ui.Connect.IsEnabled = if ($retryProbe) { $canProbe } else { -not $protected -and -not $busy -and $hasProfile }
     $ui.Connect.Content = if ($checking -and -not $protected) { 'Подключение…' }
-        elseif ($retryProbe) { 'Повторить проверку' } else { 'Подготовить подключение' }
+        elseif ($retryProbe) { 'Повторить проверку' }
+        elseif ($usingTailscale -and -not $running) { 'Запустить Tailscale' } else { 'Подготовить подключение' }
     $ui.Connect.Visibility = if ($protected) { 'Collapsed' } else { 'Visible' }
     $ui.Launch.Visibility = if ($protected) { 'Visible' } else { 'Collapsed' }
     $ui.Release.IsEnabled = -not $busy -and -not $claude
@@ -96,8 +126,12 @@ function Update-View {
             elseif ($claude -and -not $script:launched) { 'Туннель проверен' }
             else { 'Готово к запуску Claude' }
         $readyHint = if ($claude -and -not $script:launched) { 'Закройте Claude, открытый вне meenthropic, перед запуском.' }
-            else { 'DNS и HTTPS через WireGuard проверены.' }
+            else { 'DNS и HTTPS через ' + $ui.BannerLabel.Text + ' проверены.' }
         'Ready', $readyTitle, $readyHint
+    } elseif ($usingTailscale -and $armed -and -not $tailReady) {
+        'Error', 'Exit Node недоступен', 'Прокси закрыт. Защита Windows активна.'
+    } elseif ($usingTailscale -and -not $tailReady) {
+        'Idle', 'Подключение Tailscale', $ui.TailscaleStatus.Text
     } elseif (-not $hasProfile) {
         'Idle', 'Выберите профиль WireGuard', 'Для подключения нужен файл .conf.'
     } else {
@@ -128,11 +162,14 @@ function Update-View {
         elseif ($script:status) { 'CONNECT: ' + $script:status.Accepted } else { 'CONNECT: 0' }
 }
 
-function Start-Engine([string]$Profile) {
+function Start-Engine([string]$Profile, [string]$Transport = 'wireguard') {
     $key = [guid]::NewGuid().ToString('N') + [guid]::NewGuid().ToString('N')
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $binary
-    $info.Arguments = '--profile ' + (Quote-MeenthropicArgument $Profile) + ' --connection-log ' + (Quote-MeenthropicArgument $connectionLog)
+    $transportOptions = if ($Transport -eq 'tailscale') {
+        '--transport tailscale --tailscale-state ' + (Quote-MeenthropicArgument (Join-Path $configDir 'tailscale'))
+    } else { '--profile ' + (Quote-MeenthropicArgument $Profile) }
+    $info.Arguments = $transportOptions + ' --connection-log ' + (Quote-MeenthropicArgument $connectionLog)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -175,8 +212,39 @@ function Stop-Engine {
     }
     $script:status = $null
     $script:checked = $null
+    $script:tailscaleState = $null
+    $script:tailscaleArmed = $false
+    $script:exitOptions = ''
+    $script:loginPending = $false
+    $ui.ExitNode.ItemsSource = $null
     $script:launched = $false
     $script:manuallyBlocked = $false
+}
+
+function Read-TailscaleState {
+    $script:tailscaleState = Invoke-LocalApi $script:engine tailscale
+    $tail = $script:tailscaleState
+    $nodes = @(foreach ($node in $tail.Nodes) {
+        if ($node) {
+            $label = if ($node.Online) { $node.Name } else { $node.Name + ' (недоступен)' }
+            [pscustomobject]@{ ID = $node.ID; Label = $label }
+        }
+    })
+    $options = ConvertTo-Json -InputObject $nodes -Compress
+    if ($options -ne $script:exitOptions) {
+        $selected = [string]$ui.ExitNode.SelectedValue
+        if (-not $selected) { $selected = $tail.Selected }
+        $script:exitOptions = $options
+        $ui.ExitNode.ItemsSource = $nodes
+        if ($selected) { $ui.ExitNode.SelectedValue = $selected }
+    }
+    if ($script:tailscaleArmed -and -not $tail.Ready) { $script:checked = $null }
+    if ($script:loginPending -and $tail.AuthURL -and -not $script:tailscaleArmed) {
+        $script:loginPending = $false
+        if ($tail.AuthURL -match '^https://login\.tailscale\.com/') { Start-Process -FilePath $tail.AuthURL }
+    } elseif ($tail.State -in @('Running', 'NeedsMachineAuth')) {
+        $script:loginPending = $false
+    }
 }
 
 function Lock-Client {
@@ -263,7 +331,8 @@ function Read-Policy {
         if (-not $script:guard.Verified) { throw $script:guard.Error }
         if ($job.Action -eq 'Arm') {
             if (-not $script:guard.Armed) { throw 'Защита Windows не подтверждена.' }
-            $ui.Message.Text = 'Правила установлены. Проверяю DNS Windows и HTTPS через WireGuard.'
+            $script:tailscaleArmed = $ui.Transport.SelectedIndex -eq 1
+            $ui.Message.Text = 'Правила установлены. Проверяю DNS Windows и HTTPS через выбранный туннель.'
             Start-Probe
         } elseif ($job.Action -eq 'Release') {
             if ($script:guard.HasRules) { throw 'Остались правила meenthropic. Восстановление не подтверждено.' }
@@ -298,7 +367,7 @@ function Read-Probe {
         if ($output.Count -ne 1 -or -not $output[0].DNS -or -not $output[0].HTTPS) { throw 'Сетевой маршрут не подтверждён.' }
         $script:checked = $output[0]
         $script:connectionFailed = $false
-        $ui.Message.Text = 'DNS и HTTPS проверены через WireGuard в {0:HH:mm:ss}.' -f (Get-Date)
+        $ui.Message.Text = 'DNS и HTTPS проверены через {0} в {1:HH:mm:ss}.' -f $ui.BannerLabel.Text, (Get-Date)
     } catch {
         if ($script:engine -eq $job.Engine) {
             $script:checked = $null
@@ -382,7 +451,9 @@ $ui.Browse.Add_Click({
 })
 function Update-ProfileHint {
     $script:connectionFailed = $false
-    if ([string]::IsNullOrWhiteSpace($ui.ProfilePath.Text)) {
+    if ($ui.Transport.SelectedIndex -eq 1) {
+        $ui.Message.Text = 'Запустите встроенный Tailscale, чтобы войти и выбрать Exit Node.'
+    } elseif ([string]::IsNullOrWhiteSpace($ui.ProfilePath.Text)) {
         $ui.Message.Text = 'Выберите конфигурацию WireGuard.'
     } else {
         $ui.Message.Text = 'Профиль выбран. Нажмите «Подготовить подключение».'
@@ -390,8 +461,23 @@ function Update-ProfileHint {
     Update-View
 }
 $ui.ProfilePath.Add_TextChanged({ Update-ProfileHint })
+$ui.Transport.Add_SelectionChanged({ Update-ProfileHint })
+$ui.ExitNode.Add_SelectionChanged({ Update-View })
+$ui.TailscaleLogin.Add_Click({
+    try {
+        if (-not $script:engine -or $script:tailscaleArmed -or ($script:guard -and $script:guard.HasRules)) {
+            throw 'Завершите защиту Windows перед входом в Tailscale.'
+        }
+        if (-not $script:tailscaleState.AuthURL) { [void](Invoke-LocalApi $script:engine 'tailscale/login' POST 3500) }
+        $script:loginPending = $true
+        Read-TailscaleState
+        $ui.Message.Text = 'Завершите вход в браузере. Список Exit Node появится в meenthropic.'
+    } catch { $script:loginPending = $false; $ui.Message.Text = 'Не удалось открыть страницу входа в Tailscale.' }
+    Update-View
+})
 $ui.Connect.Add_Click({
-    if ($script:engine -and $script:guard -and $script:guard.Armed) {
+    $usingTailscale = $ui.Transport.SelectedIndex -eq 1
+    if ($script:engine -and $script:guard -and $script:guard.Armed -and (-not $usingTailscale -or $script:tailscaleArmed)) {
         Start-Probe
         return
     }
@@ -401,16 +487,38 @@ $ui.Connect.Add_Click({
         $ui.Message.Text = 'Запускаю сетевое ядро и проверяю Windows.'
         Update-View
         $window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Render)
+        if ($usingTailscale -and -not $script:engine) {
+            if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Соберите сетевое ядро через Build.cmd.' }
+            $script:engine = Start-Engine '' 'tailscale'
+            [void][IO.Directory]::CreateDirectory($configDir)
+            [IO.File]::WriteAllText($configPath, (@{ Profile = $ui.ProfilePath.Text; Transport = 'tailscale' } | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+            Read-TailscaleState
+            $ui.Message.Text = 'Встроенный Tailscale запущен. Выберите Exit Node после входа.'
+            return
+        }
         if (Test-ClaudeRunning) { throw 'Закройте Claude Desktop перед подготовкой защищённого запуска.' }
-        if (Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running') {
+        if (-not $usingTailscale -and (Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | Where-Object Status -eq 'Running')) {
             throw 'На ПК активен системный WireGuard. Остановите его перед запуском выборочного профиля.'
         }
         if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Соберите сетевое ядро через Build.cmd.' }
-        $profile = (Resolve-Path -LiteralPath $ui.ProfilePath.Text.Trim()).Path
-        if (-not $script:engine) {
-            $script:engine = Start-Engine $profile
-            [void][IO.Directory]::CreateDirectory($configDir)
-            [IO.File]::WriteAllText($configPath, (@{ Profile = $profile } | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+        if ($usingTailscale) {
+            $id = [string]$ui.ExitNode.SelectedValue
+            if (-not $id) { throw 'Выберите Exit Node.' }
+            if (-not $script:tailscaleState.Ready -or $script:tailscaleState.Selected -ne $id) {
+                try { [void](Invoke-LocalApi $script:engine ('tailscale/exit?id=' + [Uri]::EscapeDataString($id)) POST 4500) }
+                catch { $ui.Message.Text = 'Не удалось выбрать Exit Node. Проверьте его доступность и повторите.'; return }
+                Read-TailscaleState
+                if (-not $script:tailscaleState.Ready) { $ui.Message.Text = 'Exit Node подключается. Повторите подготовку после подключения.'; return }
+            }
+            try { [void](Invoke-LocalApi $script:engine 'tailscale/preflight' POST 8000) }
+            catch { $ui.Message.Text = 'DNS через Exit Node пока не отвечает. Повторите проверку перед включением защиты Windows.'; return }
+        } else {
+            $profile = (Resolve-Path -LiteralPath $ui.ProfilePath.Text.Trim()).Path
+            if (-not $script:engine) {
+                $script:engine = Start-Engine $profile
+                [void][IO.Directory]::CreateDirectory($configDir)
+                [IO.File]::WriteAllText($configPath, (@{ Profile = $profile; Transport = 'wireguard' } | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+            }
         }
         $ui.Message.Text = 'Подтвердите установку правил Windows через UAC.'
         Invoke-Policy Arm
@@ -497,6 +605,14 @@ $ui.CleanReset.Add_Click({
 })
 $ui.Release.Add_Click({
     try {
+        if ($ui.Transport.SelectedIndex -eq 1 -and $script:engine -and -not $script:tailscaleArmed -and
+            (-not $script:guard -or -not $script:guard.HasRules)) {
+            Stop-Engine
+            $script:connectionFailed = $false
+            $ui.Message.Text = 'Встроенный Tailscale остановлен.'
+            Update-View
+            return
+        }
         if (Test-ClaudeRunning) { throw 'Полностью завершите Claude, включая значок в трее.' }
         try { Lock-Client } catch { $ui.Message.Text = $_.Exception.Message }
         Stop-ClaudeJob
@@ -553,7 +669,10 @@ $timer.Add_Tick({
             $ui.Message.Text = if ($script:recoveringNetwork) { 'Сетевое ядро остановлено. Восстанавливаем DNS и правила Windows.' }
                 else { 'Сетевое ядро остановлено. Проверьте состояние сетевой защиты.' }
         } else {
-            try { $script:status = Invoke-LocalApi $script:engine }
+            try {
+                $script:status = Invoke-LocalApi $script:engine
+                if ($ui.Transport.SelectedIndex -eq 1) { Read-TailscaleState }
+            }
             catch {
                 if ($script:checked) {
                     $script:connectionFailed = $true
@@ -561,8 +680,10 @@ $timer.Add_Tick({
                 }
                 $script:status = $null
                 $script:checked = $null
+                $script:tailscaleState = $null
             }
             if ($script:guard -and $script:guard.Armed -and -not $script:policy -and -not $script:probe -and
+                ($ui.Transport.SelectedIndex -eq 0 -or ($script:tailscaleArmed -and $script:tailscaleState -and $script:tailscaleState.Ready)) -and
                 ([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -ge 35) { Start-Probe }
         }
     }

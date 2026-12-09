@@ -12,9 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"time"
 
+	tailtransport "meenthropic/internal/tailscale"
 	"meenthropic/internal/wireguard"
 
 	"github.com/miekg/dns"
@@ -41,9 +43,16 @@ func (r *runtime) control(key string) http.Handler {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if r.tailscale != nil && r.tailscaleControl(w, req) {
+			return
+		}
 		switch req.Method + " " + req.URL.Path {
 		case "GET /state":
 		case "POST /prepare":
+			if r.tailscale != nil && !r.tailscale.Snapshot().Ready {
+				http.Error(w, "selected Tailscale exit node is unavailable", http.StatusConflict)
+				return
+			}
 			nonce := make([]byte, 12)
 			if _, err := rand.Read(nonce); err != nil {
 				http.Error(w, "probe unavailable", http.StatusServiceUnavailable)
@@ -94,6 +103,7 @@ func (r *runtime) control(key string) http.Handler {
 		case "POST /unlock":
 			r.mu.Lock()
 			proved := r.probeSeen && r.verifiedProbe == r.probeDNS && !r.verified.IsZero() && time.Since(r.verified) < proofLifetime
+			proved = proved && (r.tailscale == nil || r.tailscale.Snapshot().Ready)
 			if proved {
 				r.enableLocked()
 			}
@@ -112,6 +122,44 @@ func (r *runtime) control(key string) http.Handler {
 		}
 		jsonResponse(w, r.state())
 	})
+}
+
+func (r *runtime) tailscaleControl(w http.ResponseWriter, req *http.Request) bool {
+	t := r.tailscale
+	switch req.Method + " " + req.URL.Path {
+	case "GET /tailscale":
+	case "POST /tailscale/login":
+		ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
+		defer cancel()
+		if err := t.Login(ctx); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+	case "POST /tailscale/exit":
+		r.invalidateTransport()
+		defer r.invalidateTransport()
+		ctx, cancel := context.WithTimeout(req.Context(), 3*time.Second)
+		defer cancel()
+		if err := t.Select(ctx, req.URL.Query().Get("id")); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return true
+		}
+	case "POST /tailscale/preflight":
+		if !t.Snapshot().Ready {
+			http.Error(w, "selected Tailscale exit node is unavailable", http.StatusConflict)
+			return true
+		}
+		answer, err := r.exchange(new(dns.Msg).SetQuestion("example.com.", dns.TypeA))
+		if err != nil || answer.Rcode != dns.RcodeSuccess || len(answer.Answer) == 0 {
+			http.Error(w, "DNS through the selected Tailscale exit node is unavailable", http.StatusBadGateway)
+			return true
+		}
+	default:
+		return false
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	jsonResponse(w, t.Snapshot())
+	return true
 }
 
 func jsonResponse(w http.ResponseWriter, payload any) {
@@ -133,35 +181,43 @@ func listenLocalDNS(address string) (net.PacketConn, net.Listener, error) {
 }
 
 func run() error {
+	route := flag.String("transport", "wireguard", "outbound transport: wireguard or tailscale")
+	stateDir := flag.String("tailscale-state", "", "private directory for the embedded Tailscale node")
 	profilePath := flag.String("profile", "", "WireGuard profile path")
 	checkProfile := flag.Bool("check-profile", false, "validate the profile without starting the tunnel")
 	checkEndpoint := flag.Bool("check-endpoint", false, "resolve the VPN endpoint without starting the tunnel")
 	logPath := flag.String("connection-log", "", "append connection events to this local JSONL file")
 	flag.Parse()
 	key := os.Getenv("MEENTHROPIC_CONTROL_KEY")
-	if *profilePath == "" || !*checkProfile && !*checkEndpoint && len(key) < 32 {
-		return errors.New("a WireGuard profile and local control key are required")
-	}
-	file, err := os.Open(*profilePath)
-	if err != nil {
-		return errors.New("cannot open the WireGuard profile")
-	}
-	cfg, err := wireguard.ParseProfile(file)
-	_ = file.Close()
-	if err != nil {
-		return err
-	}
-	if *checkProfile {
-		fmt.Println("WireGuard profile OK")
-		return nil
-	}
-	endpoint, err := cfg.ResolveEndpoint()
-	if err != nil {
-		return err
-	}
-	if *checkEndpoint {
-		fmt.Println("WireGuard endpoint DNS OK")
-		return nil
+	var cfg wireguard.Profile
+	var endpoint netip.AddrPort
+	if *route == "wireguard" {
+		if *profilePath == "" || !*checkProfile && !*checkEndpoint && len(key) < 32 {
+			return errors.New("a WireGuard profile and local control key are required")
+		}
+		file, err := os.Open(*profilePath)
+		if err != nil {
+			return errors.New("cannot open the WireGuard profile")
+		}
+		cfg, err = wireguard.ParseProfile(file)
+		_ = file.Close()
+		if err != nil {
+			return err
+		}
+		if *checkProfile {
+			fmt.Println("WireGuard profile OK")
+			return nil
+		}
+		endpoint, err = cfg.ResolveEndpoint()
+		if err != nil {
+			return err
+		}
+		if *checkEndpoint {
+			fmt.Println("WireGuard endpoint DNS OK")
+			return nil
+		}
+	} else if *route != "tailscale" || *stateDir == "" || len(key) < 32 || *checkProfile || *checkEndpoint || *profilePath != "" {
+		return errors.New("Tailscale requires a state directory and local control key")
 	}
 	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -187,15 +243,25 @@ func run() error {
 			return errors.New("cannot open the local connection journal")
 		}
 		defer log.close()
-		log.write(connectionEvent{Event: "engine", Result: "starting"})
-		defer log.write(connectionEvent{Event: "engine", Result: "stopped"})
+		log.write(connectionEvent{Event: "engine", Route: *route, Result: "starting"})
+		defer log.write(connectionEvent{Event: "engine", Route: *route, Result: "stopped"})
 	}
-	stack, closeTunnel, err := cfg.Open(endpoint)
-	if err != nil {
-		return err
+	r := &runtime{route: *route, log: log}
+	if *route == "tailscale" {
+		stack, closeTunnel, err := tailtransport.Open(*stateDir)
+		if err != nil {
+			return err
+		}
+		defer closeTunnel()
+		r.stack, r.resolvers, r.tailscale = stack, stack.Resolvers(), stack
+	} else {
+		stack, closeTunnel, err := cfg.Open(endpoint)
+		if err != nil {
+			return err
+		}
+		defer closeTunnel()
+		r.stack, r.resolvers = stack, cfg.Resolvers()
 	}
-	defer closeTunnel()
-	r := &runtime{stack: stack, route: "wireguard", resolvers: cfg.Resolvers(), log: log}
 	defer r.lock()
 	proxyServer := &http.Server{Handler: http.HandlerFunc(r.proxy), ReadHeaderTimeout: 3 * time.Second, MaxHeaderBytes: 16 * 1024}
 	controlServer := &http.Server{Handler: r.control(key), ReadHeaderTimeout: 2 * time.Second, WriteTimeout: 16 * time.Second}
@@ -225,6 +291,14 @@ func run() error {
 		case failure := <-failures:
 			return errors.New(failure)
 		case now := <-proofTimer.C:
+			if r.tailscale != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				status := r.tailscale.Refresh(ctx)
+				cancel()
+				if !status.Ready {
+					r.invalidateTransport()
+				}
+			}
 			r.expireProof(now)
 		}
 	}

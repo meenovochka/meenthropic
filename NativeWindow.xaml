@@ -271,7 +271,7 @@
               <DockPanel>
                 <TextBlock x:Name="HttpsStatus" DockPanel.Dock="Right" Style="{StaticResource StatusValue}"/>
                 <ContentControl DockPanel.Dock="Left" Style="{StaticResource IconTile}" Content="{StaticResource LockIcon}" Margin="0,0,10,0"/>
-                <TextBlock Text="HTTPS через WireGuard" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                <TextBlock Text="HTTPS через туннель" VerticalAlignment="Center" TextWrapping="Wrap"/>
               </DockPanel>
             </Border>
             <Border Style="{StaticResource StatusRow}" Padding="0,7,0,0" MinHeight="40">
@@ -287,6 +287,12 @@
         <Border Grid.Column="2" Style="{StaticResource Panel}">
           <StackPanel>
             <TextBlock Text="Подключение" Style="{StaticResource SectionTitle}" Margin="0,0,0,12"/>
+            <ComboBox x:Name="Transport" SelectedIndex="0" AutomationProperties.Name="Транспорт"
+                      Margin="0,0,0,10" Padding="8,4" MinHeight="32">
+              <ComboBoxItem Content="WireGuard"/>
+              <ComboBoxItem Content="Tailscale"/>
+            </ComboBox>
+            <StackPanel x:Name="WireGuardOptions">
             <TextBlock Text="Профиль WireGuard (.conf)" Style="{StaticResource Caption}" Margin="0,0,0,6"/>
             <Border Background="#131A16" BorderBrush="#3A463D" BorderThickness="1" CornerRadius="8">
               <DockPanel Margin="8,3,3,3">
@@ -302,6 +308,15 @@
                          VerticalContentAlignment="Center"/>
               </DockPanel>
             </Border>
+            </StackPanel>
+            <StackPanel x:Name="TailscaleOptions" Visibility="Collapsed">
+              <TextBlock Text="Exit Node" Style="{StaticResource Caption}" Margin="0,0,0,6"/>
+              <ComboBox x:Name="ExitNode" DisplayMemberPath="Label" SelectedValuePath="ID"
+                        AutomationProperties.Name="Exit Node Tailscale" Margin="0,0,0,8" MinHeight="32" Padding="8,4"/>
+              <TextBlock x:Name="TailscaleStatus" TextWrapping="Wrap" Style="{StaticResource Caption}"/>
+              <Button x:Name="TailscaleLogin" Visibility="Collapsed" Content="Войти в Tailscale"
+                      HorizontalAlignment="Left" Margin="0,8,0,0" Style="{StaticResource QuietButton}"/>
+            </StackPanel>
             <TextBlock Text="На время защиты системный DNS идёт через туннель." TextWrapping="Wrap"
                        Style="{StaticResource Caption}" Margin="0,14,0,0"/>
             <Border BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,12,0,0" Padding="0,10,0,0">
