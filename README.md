@@ -47,46 +47,12 @@
 <summary>Совместимость с Hiddify, zapret и штатным Tailscale</summary>
 
 - **Hiddify.** Проверен режим **System proxy** одновременно с защищённым Claude Desktop. При чужих правилах NRPT meenthropic остановит подготовку. Режим TUN Hiddify в эту проверку не входил.
-- **Zapret 2.0.0.** Проверены HTTPS и DNS с пресетом **ALT11**, отключённым **Game Filter** и включённым Hiddify System Proxy. Холодный запуск Tailscale в этой конфигурации дополнительно подтвердил пользователь. Другие пресеты и режимы Game Filter не проверялись.
+- **Zapret 2.0.0.** Проверены HTTPS и DNS с пресетом **ALT11**, отключённым **Game Filter** и включённым Hiddify System Proxy.
 - **Штатный Tailscale.** Локальный клиент для meenthropic не нужен. Если он требуется для других задач, его можно оставить запущенным. Когда он устанавливает собственные правила NRPT, отключите **Use Tailscale DNS** на этом ПК. На удалённом Exit Node Tailscale должен работать.
 
 </details>
 
 ## Маршрутизация
-
-```mermaid
-flowchart TB
-    gui["meenthropic · GUI"]
-    guard["Защита Windows · Firewall и NRPT"]
-    claude["Claude Desktop"]
-    apps["Другие приложения"]
-    dns["Windows DNS Client"]
-
-    subgraph core["Сетевое ядро meenthropic"]
-        proxy["Локальный CONNECT-прокси"]
-        relay["DNS на 127.0.0.1"]
-        tunnel["Стек выбранного транспорта"]
-        proxy --> tunnel
-        relay --> tunnel
-    end
-
-    peer["Пир WireGuard или Tailscale Exit Node"]
-    https["Серверы HTTPS"]
-    resolver["DNS выбранного транспорта"]
-    direct["Обычная сеть Windows"]
-
-    gui -. "запуск с прокси" .-> claude
-    gui -. "UAC" .-> guard
-    guard -. "правила NRPT" .-> dns
-    claude -->|"CONNECT · TCP/443"| proxy
-    claude -->|"системный DNS"| dns
-    apps -->|"системный DNS"| dns
-    apps -->|"остальной трафик"| direct
-    dns --> relay
-    tunnel --> peer
-    peer --> https
-    peer --> resolver
-```
 
 - **Брандмауэр.** Прямой доступ за пределами loopback блокируется для пакета Claude, известных путей его компонентов и службы Windows DNS Client. При наличии чужой политики NRPT подготовка останавливается.
 - **Системный DNS.** Через туннель идут запросы общей службы Windows DNS Client, в том числе от других приложений. Приложения с собственным резолвером или DoH используют свой маршрут, если им разрешён прямой доступ.
