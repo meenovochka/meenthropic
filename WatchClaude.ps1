@@ -25,10 +25,13 @@ try {
         [void]$engine.Handle
         if ($engine.HasExited -or $engine.StartTime.ToUniversalTime().Ticks -ne $EngineStart) { exit 1 }
         [void][Meenthropic.GuardHost]::VerifySession($launcher, $engine)
+        # VerifySession requires the launcher and engine to belong to this same Windows user.
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $sessionUser = $identity.User } finally { $identity.Dispose() }
         $mutex = [Threading.Mutex]::new($false, 'Global\meenthropic-native-session')
         try { $sessionOwned = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $sessionOwned = $true }
         if (-not $sessionOwned) { exit 1 }
-        $lease = New-GuardWatchLease (Get-GuardObjectName $WatchEvent 'lease')
+        $lease = New-GuardWatchLease (Get-GuardObjectName $WatchEvent 'lease') $sessionUser
     }
     $active = [Threading.EventWaitHandle]::OpenExisting($WatchEvent)
     try {

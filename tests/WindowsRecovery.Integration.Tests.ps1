@@ -64,12 +64,16 @@ try {
     $leaseFixture = @'
 param([string]$Name)
 $ErrorActionPreference = 'Stop'
-__LEASE_FUNCTION__
-$event = New-GuardWatchLease $Name
+__LEASE_FUNCTIONS__
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+try { $sessionUser = $identity.User } finally { $identity.Dispose() }
+$event = New-GuardWatchLease $Name $sessionUser
 try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
 '@
-    $leaseFixture.Replace('__LEASE_FUNCTION__', 'function New-GuardWatchLease {' +
-        (Get-Command New-GuardWatchLease -CommandType Function).Definition + '}') |
+    $leaseFunctions = foreach ($name in 'New-GuardWatchLeaseAcl', 'New-GuardWatchLease') {
+        "function $name {$((Get-Command -Name $name -CommandType Function).Definition)}"
+    }
+    $leaseFixture.Replace('__LEASE_FUNCTIONS__', ($leaseFunctions -join [Environment]::NewLine)) |
         Set-Content -LiteralPath $watchScript -Encoding UTF8
     $watch = Start-Process -FilePath $shell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-NonInteractive',
         '-File', (Quote-MeenthropicArgument $watchScript), '-Name', (Quote-MeenthropicArgument $state.Lease))

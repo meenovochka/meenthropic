@@ -98,7 +98,7 @@ Start-Sleep -Seconds 120
     }
     # The fixture runs without elevation and uses a fake engine and a private mutex.
     $watchSource = $watchSource.Replace('[void][Meenthropic.GuardHost]::VerifySession($launcher, $engine)', '')
-    $watchSource = $watchSource.Replace('New-GuardWatchLease (Get-GuardObjectName $WatchEvent ''lease'')',
+    $watchSource = $watchSource.Replace('New-GuardWatchLease (Get-GuardObjectName $WatchEvent ''lease'') $sessionUser',
         '[Threading.EventWaitHandle]::new($true, ''ManualReset'', (Get-GuardObjectName $WatchEvent ''lease''))')
     [IO.File]::WriteAllText((Join-Path $temp 'WatchClaude.ps1'), $watchSource, [Text.UTF8Encoding]::new($true))
     Copy-Item -LiteralPath (Join-Path $appRoot 'NetworkPolicy.ps1') -Destination (Join-Path $temp 'NetworkPolicy.ps1')

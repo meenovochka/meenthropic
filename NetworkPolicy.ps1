@@ -7,7 +7,7 @@ function Get-GuardObjectName([string]$WatchEvent, [string]$Suffix) {
     return 'Global\' + $WatchEvent.Substring('Local\'.Length) + '-' + $Suffix
 }
 
-function New-GuardWatchLease([string]$Name) {
+function New-GuardWatchLeaseAcl([Security.Principal.SecurityIdentifier]$SessionUser) {
     $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
     $systemAccount = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $acl = [Security.AccessControl.EventWaitHandleSecurity]::new()
@@ -15,6 +15,12 @@ function New-GuardWatchLease([string]$Name) {
     foreach ($sid in $administrators, $systemAccount) {
         $acl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($sid, 'FullControl', 'Allow'))
     }
+    $acl.AddAccessRule([Security.AccessControl.EventWaitHandleAccessRule]::new($SessionUser, 'Synchronize, ReadPermissions', 'Allow'))
+    return $acl
+}
+
+function New-GuardWatchLease([string]$Name, [Security.Principal.SecurityIdentifier]$SessionUser) {
+    $acl = New-GuardWatchLeaseAcl $SessionUser
     $created = $false
     $lease = [Threading.EventWaitHandle]::new($true, 'ManualReset', $Name, [ref]$created, $acl)
     if (-not $created) {

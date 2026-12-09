@@ -68,6 +68,25 @@ Start-Sleep -Seconds 120
 'Guard worker result, timeout and mutex release passed.'
 
 . (Join-Path $appRoot 'NetworkPolicy.ps1')
+
+$sessionUser = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111-222-333-1001')
+$acl = New-GuardWatchLeaseAcl $sessionUser
+$rules = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))
+$sessionRule = @($rules | Where-Object { $_.IdentityReference -eq $sessionUser })
+$readRights = [Security.AccessControl.EventWaitHandleRights]'Synchronize, ReadPermissions'
+if ($sessionRule.Count -ne 1 -or $sessionRule[0].EventWaitHandleRights -ne $readRights -or
+    $sessionRule[0].AccessControlType -ne 'Allow') {
+    throw 'The verified session user may only wait on the lease and read its permissions.'
+}
+$controllerSids = 'S-1-5-32-544', 'S-1-5-18'
+$controllers = @($rules | Where-Object { $_.IdentityReference.Value -in $controllerSids })
+if ($rules.Count -ne 3 -or $controllers.Count -ne 2 -or
+    @($controllers | Where-Object { $_.EventWaitHandleRights -ne 'FullControl' -or $_.AccessControlType -ne 'Allow' }).Count -ne 0 -or
+    $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') {
+    throw 'Only Administrators and SYSTEM may control the lease, and Administrators must own it.'
+}
+'The lease grants the verified user read and wait access and reserves control for Administrators and SYSTEM.'
+
 $guardMutexName = 'Local\' + [IO.Path]::GetFileName($temp) + '-release'
 foreach ($name in 'Invoke-Guard') {
     $definition = $guardScript.Find({
