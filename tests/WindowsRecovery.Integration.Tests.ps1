@@ -47,7 +47,7 @@ function Wait-Until([scriptblock]$Condition) {
 }
 function New-OwnedFixtureRules {
     New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
-    $nrptNames.Add((Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker).Name)
+    $nrptNames.Add((Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker -PassThru).Name)
 }
 function Test-TaskRemoved { return -not (Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue) }
 function Assert-Restored {
