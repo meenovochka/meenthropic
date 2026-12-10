@@ -16,26 +16,20 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) "meenthropic-integration-$id"
 $fixtureProgram = Join-Path $temp 'fixture.exe'
 $watchScript = Join-Path $temp 'lease.ps1'
 $shell = Join-Path $PSHOME 'powershell.exe'
-$prefix = "meenthropic-it-$id-"
-$group = $prefix + 'group'
-$marker = $prefix + 'dns'
-$guardMutexName = 'Global\' + $prefix + 'guard'
+$itPrefix = "meenthropic-it-$id-"
+$helper = Join-Path $env:ProgramFiles 'meenthropic\meenthropic-guard.exe'
+if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw 'Install meenthropic with Setup.exe before the integration test.' }
+$watchEvent = 'Local\meenthropic-claude-' + [guid]::NewGuid().ToString('N')
 $state = [pscustomobject]@{
-    Task = $prefix + 'recovery'; Description = $recoveryTag + $id
-    Lease = 'Global\' + $prefix + 'lease'; Job = 'Global\' + $prefix + 'job'
+    Task = $recoveryTask; Description = $recoveryTag + $watchEvent
+    Lease = Get-GuardObjectName $watchEvent 'lease'; Job = Get-GuardObjectName $watchEvent 'job'
     LauncherPid = $PID; LauncherStart = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime().Ticks
     EnginePid = 0; EngineStart = 0L; EnginePath = $fixtureProgram
+    ClaudeWatchEvent = $watchEvent
 }
-$policySource = @(
-    [IO.File]::ReadAllText((Join-Path $appRoot 'NetworkPolicy.ps1'))
-    ('$group = ''{0}''' -f $group)
-    ('$marker = ''{0}''' -f $marker)
-    ('$prefix = ''{0}''' -f $prefix)
-    ('$guardMutexName = ''{0}''' -f $guardMutexName)
-) -join [Environment]::NewLine
-$ownedFirewall = $prefix + 'owned'
-$foreignFirewall = $prefix + 'foreign'
-$foreignMarker = $prefix + 'another-dns'
+$ownedFirewall = 'meenthropic-native-v1-it-' + $id
+$foreignFirewall = $itPrefix + 'foreign'
+$foreignMarker = $itPrefix + 'another-dns'
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
 $job = $null
 
@@ -49,7 +43,7 @@ function Wait-Until([scriptblock]$Condition) {
 }
 function New-OwnedFixtureRules {
     New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
-    Add-DnsClientNrptRule -Namespace ".$prefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
+    Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
 }
 function Test-TaskRemoved { return -not (Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue) }
 function Assert-Restored {
@@ -99,14 +93,13 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     }
     if (-not $blocked -or -not @(Get-OwnedDns).Count) { throw 'Recovery lifted rules while a recorded program was alive.' }
 
-    Register-NetworkRecoveryTask $state $policySource
-    $argumentText = (Get-ScheduledTask -TaskName $state.Task).Actions[0].Arguments
-    $encoded = ($argumentText -split ' ')[-1]
-    $payload = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($encoded))
-    $tokens = $null
-    $parseErrors = $null
-    [void][Management.Automation.Language.Parser]::ParseInput($payload, [ref]$tokens, [ref]$parseErrors)
-    if ($parseErrors) { throw $parseErrors[0] }
+    Register-NetworkRecoveryTask $state $helper
+    $action = (Get-ScheduledTask -TaskName $state.Task).Actions[0]
+    if (-not [string]::Equals($action.Execute, $helper, [StringComparison]::OrdinalIgnoreCase) -or
+        $action.Arguments -notlike '--recover *' -or $action.Arguments.Length -gt 300 -or
+        $action.Arguments -notlike "*$watchEvent*") {
+        throw 'The recovery task does not run the installed helper with short session data.'
+    }
     [xml]$registered = Export-ScheduledTask -TaskName $state.Task -TaskPath '\'
     if (-not $registered.SelectSingleNode('//*[local-name()="BootTrigger"]') -or
         $registered.SelectSingleNode('//*[local-name()="Repetition"]/*[local-name()="Interval"]').InnerText -ne 'PT1M') {
@@ -121,7 +114,7 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     $lastResult = (Get-ScheduledTaskInfo -TaskName $state.Task).LastTaskResult
     $dnsCount = @(Get-OwnedDns).Count
     if ($lastResult -ne 0 -or -not $dnsCount -or $client.HasExited -or $engine.HasExited) {
-        throw "Healthy task run failed: result=$lastResult, args=$($argumentText.Length), DNS=$dnsCount, client exited=$($client.HasExited), engine exited=$($engine.HasExited)."
+        throw "Healthy task run failed: result=$lastResult, args=$($action.Arguments.Length), DNS=$dnsCount, client exited=$($client.HasExited), engine exited=$($engine.HasExited)."
     }
 
     $watch.Kill()
@@ -136,7 +129,7 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     $startupClient = Start-Process -FilePath $fixtureProgram -WindowStyle Hidden -PassThru
     $processes.Add($startupClient)
     $state.LauncherStart = 1L
-    Register-NetworkRecoveryTask $state $policySource
+    Register-NetworkRecoveryTask $state $helper
     Start-ScheduledTask -TaskName $state.Task
     Wait-Until { Test-TaskRemoved }
     Assert-Restored
@@ -155,7 +148,8 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($rule) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     }
-    foreach ($rule in @(Get-DnsClientNrptRule | Where-Object { $_.DisplayName -eq $marker -and $_.Comment -in @($marker, $foreignMarker) })) {
+    foreach ($rule in @(Get-OwnedDns)) { Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false }
+    foreach ($rule in @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $foreignMarker })) {
         Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false
     }
     foreach ($file in $fixtureProgram, $watchScript) { [IO.File]::Delete($file) }

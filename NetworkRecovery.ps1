@@ -63,34 +63,39 @@ function Invoke-ScheduledNetworkRecovery($State) {
     }
 }
 
-function New-RecoveryTaskArguments($State, [string]$PolicySource) {
-    $payload = @(
-        'Set-StrictMode -Version Latest'
-        '$ErrorActionPreference = ''Stop'''
-        $PolicySource
-        foreach ($name in 'Stop-NamedClaudeJob', 'Get-GuardProcessIdentity', 'Test-RecoverySessionAlive', 'Invoke-ScheduledNetworkRecovery') {
-            "function $name {"
-            (Get-Command -Name $name -CommandType Function).Definition
-            '}'
+function New-RecoveryTaskArguments($State) {
+    if (-not [regex]::IsMatch([string]$State.ClaudeWatchEvent, '^Local\\meenthropic-claude-[a-f0-9]{32}$')) {
+        throw 'Некорректное имя сеанса восстановления.'
+    }
+    foreach ($pair in @(@('LauncherPid', $State.LauncherPid), @('EnginePid', $State.EnginePid))) {
+        $number = 0L
+        if (-not [long]::TryParse([string]$pair[1], [ref]$number) -or $number -le 0 -or $number -gt 4194304) {
+            throw 'Некорректные идентификаторы процессов сеанса восстановления.'
         }
-        '$state = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''' +
-            [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($State | ConvertTo-Json -Compress))) + ''')) | ConvertFrom-Json'
-        'Invoke-ScheduledNetworkRecovery $state'
-    ) -join [Environment]::NewLine
-    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
-    $arguments = '-NoProfile -NonInteractive -EncodedCommand ' + $encoded
-    if ($arguments.Length -gt 30000) { throw 'Команда задачи восстановления превышает предел Windows.' }
-    return $arguments
+    }
+    foreach ($pair in @(@('LauncherStart', $State.LauncherStart), @('EngineStart', $State.EngineStart))) {
+        $number = 0L
+        if (-not [long]::TryParse([string]$pair[1], [ref]$number) -or $number -le 0) {
+            throw 'Некорректное время старта процессов сеанса восстановления.'
+        }
+    }
+    $path = [string]$State.EnginePath
+    if ($path.Length -eq 0 -or $path.Length -gt 512 -or $path.IndexOf('"') -ge 0 -or -not [IO.Path]::IsPathRooted($path)) {
+        throw 'Некорректный путь сетевого ядра в задаче восстановления.'
+    }
+    return '--recover ' + [string]$State.LauncherPid + ' ' + [string]$State.LauncherStart + ' ' +
+        [string]$State.EnginePid + ' ' + [string]$State.EngineStart + ' ' + [string]$State.ClaudeWatchEvent + ' "' + $path + '"'
 }
 
-function Register-NetworkRecoveryTask($State, [string]$PolicySource) {
+function Register-NetworkRecoveryTask($State, [string]$ExecutePath) {
     $existing = Get-ScheduledTask -TaskName $State.Task -TaskPath '\' -ErrorAction SilentlyContinue
     if ($existing -and -not $existing.Description.StartsWith($recoveryTag, [StringComparison]::Ordinal)) {
         throw 'Имя задачи восстановления meenthropic занято другой задачей.'
     }
+    if (-not $ExecutePath) { $ExecutePath = [Meenthropic.InstalledGuard]::Path }
     $parameters = @{
         TaskName = $State.Task; TaskPath = '\'; Description = $State.Description
-        Action = New-ScheduledTaskAction -Execute (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe') -Argument (New-RecoveryTaskArguments $State $PolicySource)
+        Action = New-ScheduledTaskAction -Execute $ExecutePath -Argument (New-RecoveryTaskArguments $State)
         Trigger = @(
             (New-ScheduledTaskTrigger -AtStartup),
             (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval ([TimeSpan]::FromMinutes(1)))

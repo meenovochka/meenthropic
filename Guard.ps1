@@ -1,12 +1,13 @@
 ﻿param(
-    [ValidateSet('Inspect', 'Arm', 'Release')][string]$Action = 'Inspect',
+    [ValidateSet('Inspect', 'Arm', 'Release', 'Recover')][string]$Action = 'Inspect',
     [switch]$Worker,
     [switch]$Recovery,
     [int]$LauncherPid,
     [long]$LauncherStart,
     [int]$EnginePid,
     [long]$EngineStart,
-    [ValidatePattern('^Local\\meenthropic-claude-[a-f0-9]{32}$')][string]$ClaudeWatchEvent
+    [ValidatePattern('^Local\\meenthropic-claude-[a-f0-9]{32}$')][string]$ClaudeWatchEvent,
+    [string]$EnginePath
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -152,6 +153,18 @@ function Test-GuardSessionOwner {
 }
 
 function Invoke-Guard {
+    if ($Action -eq 'Recover') {
+        if (-not $LauncherPid -or -not $EnginePid -or -not $ClaudeWatchEvent -or -not $EnginePath) {
+            throw 'Не переданы данные сеанса восстановления.'
+        }
+        Invoke-ScheduledNetworkRecovery ([pscustomobject]@{
+            Task = $recoveryTask; Description = $recoveryTag + $ClaudeWatchEvent
+            Lease = Get-GuardObjectName $ClaudeWatchEvent 'lease'; Job = Get-GuardObjectName $ClaudeWatchEvent 'job'
+            LauncherPid = $LauncherPid; LauncherStart = $LauncherStart; EnginePid = $EnginePid; EngineStart = $EngineStart
+            EnginePath = $EnginePath
+        })
+        return [pscustomobject]@{ Armed = $false; HasRules = $true; Version = '' }
+    }
     if ($Action -eq 'Inspect') { return Get-GuardSnapshot }
     $mutex = [Threading.Mutex]::new($false, $guardMutexName)
     $acquired = $false
@@ -182,7 +195,7 @@ function Invoke-Guard {
             Task = $recoveryTask; Description = $recoveryTag + $ClaudeWatchEvent
             Lease = Get-GuardObjectName $ClaudeWatchEvent 'lease'; Job = Get-GuardObjectName $ClaudeWatchEvent 'job'
             LauncherPid = $LauncherPid; LauncherStart = $LauncherStart; EnginePid = $EnginePid; EngineStart = $EngineStart
-            EnginePath = $enginePath
+            EnginePath = $enginePath; ClaudeWatchEvent = $ClaudeWatchEvent
         }
         if (-not (Test-RecoverySessionAlive $state)) { throw 'Лаунчер, сетевое ядро или наблюдатель завершились до установки правил.' }
         if (Test-ClaudeRunning) { throw 'Полностью завершите Claude Desktop, включая значок в трее.' }
@@ -195,7 +208,7 @@ function Invoke-Guard {
         if (-not $alreadyArmed -and (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count)) {
             throw 'На ПК уже настроена политика NRPT. meenthropic не будет изменять её автоматически.'
         }
-        Register-NetworkRecoveryTask $state ([Meenthropic.GuardHost]::ReadScript('NetworkPolicy.ps1'))
+        Register-NetworkRecoveryTask $state
         if ($alreadyArmed) { return $armed }
         $created = [Collections.Generic.List[string]]::new()
         $dnsAdded = $false

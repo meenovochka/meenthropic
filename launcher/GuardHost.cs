@@ -97,6 +97,15 @@ namespace Meenthropic {
             options[eventParameter] = args[offset + 4];
         }
 
+        private static void ReadRecover(string[] args, int offset,Hashtable options) {
+            ReadSession(args, offset, options, "ClaudeWatchEvent");
+            string path = args[offset + 5];
+            if (path.Length == 0 || path.Length > 512 || path.IndexOf('"') >= 0 || path.Any(char.IsControl) ||
+                !Path.IsPathRooted(path))
+                throw new ArgumentException("Invalid engine path.");
+            options["EnginePath"] = path;
+        }
+
         private static string Invoke(string script, Hashtable options) {
             string modules = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules");
             using (var runspace = RunspaceFactory.CreateRunspace(InitialSessionState.CreateDefault2()))
@@ -121,6 +130,13 @@ namespace Meenthropic {
             try {
                 ConfigureHost();
                 var options = new Hashtable();
+                if (args.Length == 7 && args[0] == "--recover") {
+                    ReadRecover(args, 1, options);
+                    options["Action"] = "Recover";
+                    options["Worker"] = new SwitchParameter(true);
+                    string result = Invoke("Guard.ps1", options);
+                    return result.Contains("\"Verified\":true") ? 0 : 1;
+                }
                 if (args.Length == 6 && args[0] == "--watch") {
                     ReadSession(args, 1, options, "WatchEvent");
                     Invoke("WatchClaude.ps1", options);
