@@ -202,13 +202,13 @@ function Invoke-OwnedUninstall {
         if ($item.Name -eq 'meenthropic-guard.exe' -or $item.Name -eq 'instance.id') { continue }
         Remove-Item -LiteralPath $item.FullName -Recurse -Force
     }
-    Remove-OwnedUninstallEntry ([Meenthropic.InstalledGuard]::Path)
     Start-Process -FilePath (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') `
         -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', (New-DeferredCleanup $install $instanceId))
+    Remove-OwnedUninstallEntry ([Meenthropic.InstalledGuard]::Path)
 }
 
 function New-DeferredCleanup([string]$Install, [string]$InstanceId) {
-    return '$path = ''' + $Install + '''; $id = ''' + $InstanceId + '''; $marker = Join-Path $path ''instance.id''; for ($i = 0; $i -lt 90; $i++) { if (-not (Test-Path -LiteralPath $path)) { break }; if (-not (Test-Path -LiteralPath $marker)) { break }; if ((Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue).Trim() -ne $id) { break }; Start-Sleep -Seconds 2; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }'
+    return '$path = ''' + $Install + '''; $id = ''' + $InstanceId + '''; $marker = Join-Path $path ''instance.id''; $quarantine = $path + ''.removed-'' + $id; $mutex = [Threading.Mutex]::new($false, ''Global\meenthropic-setup''); $acquired = $false; try { try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(180)) } catch [Threading.AbandonedMutexException] { $acquired = $true } } catch { $acquired = $false }; if ($acquired) { try { for ($i = 0; $i -lt 10; $i++) { if (-not (Test-Path -LiteralPath $path)) { break }; if (-not (Test-Path -LiteralPath $marker)) { break }; if ((Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue).Trim() -ne $id) { break }; try { Rename-Item -LiteralPath $path -NewName ([IO.Path]::GetFileName($quarantine)) -ErrorAction Stop; break } catch { Start-Sleep -Seconds 2 } } } finally { $mutex.ReleaseMutex(); $mutex.Dispose() } } else { try { $mutex.Dispose() } catch { } }; if (Test-Path -LiteralPath $quarantine) { for ($i = 0; $i -lt 180; $i++) { Remove-Item -LiteralPath $quarantine -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath $quarantine)) { break }; Start-Sleep -Seconds 1 } }'
 }
 
 function Invoke-Guard {

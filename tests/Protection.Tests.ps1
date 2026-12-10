@@ -22,6 +22,7 @@ $script:nrpt = @()
 $script:flushes = 0
 $script:sabotage = $false
 $script:failPattern = $null
+$script:failRename = $false
 $script:firewallEnabled = $true
 function Get-ClaudePackage { throw 'Package discovery is mocked for the design test.' }
 function Test-Guard($Package) { return $false }
@@ -44,7 +45,8 @@ function Get-NetFirewallProfile([string]$PolicyStore) {
         [pscustomobject]@{ Enabled = 'True'; AllowLocalFirewallRules = 'True' }
     )
 }
-function Set-NetFirewallRule([string]$Name, [string]$NewName) {
+function Rename-NetFirewallRule([string]$Name, [string]$NewName) {
+    if ($script:failRename) { throw 'Mocked Windows failure while renaming the rule.' }
     $script:store = @($script:store | ForEach-Object { if ($_.Name -eq $Name) { $_.Name = $NewName }; $_ })
 }
 function New-NetFirewallRule {
@@ -177,6 +179,35 @@ try {
 
     $script:store = @(
         (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $old)
+    )
+    $script:failRename = $true
+    $failed = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $failed = $true }
+    $script:failRename = $false
+    if (-not $failed) { throw 'Synchronization accepted a replacement that was never renamed to the permanent rule.' }
+    if (@($script:store | Where-Object Name -eq ($prefix + 'package-Outbound')).Count) {
+        throw 'The rename failure test expected the old rule to be gone before the rename broke.'
+    }
+    $blocked = @($script:store | Where-Object {
+        $_.Name -like ($prefix + 'package-Outbound-replace-*') -and $_.Action -eq 'Block' -and
+        @(Compare-Object @($_.RemoteAddress) $protectedRanges).Count -eq 0
+    })
+    if ($blocked.Count -ne 1) {
+        throw 'A rename failure after the old rule was removed left no working outbound block.'
+    }
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $recovered = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $recovered[$rule.Name] = $rule }
+    if ($recovered.Count -ne 7 -or @($recovered.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        $recovered[($prefix + 'package-Outbound')].Action -ne 'Block' -or
+        @(Compare-Object @($recovered[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0) {
+        throw 'The retry after a rename failure did not converge to the confirmed permanent rule set.'
+    }
+    'A rename failure after the old rule was removed kept the confirmed replacement in force, and a retry converged.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
         (New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges),
         (New-FixtureRule 'foreign-rule' 'foreign' 'Outbound' $null $null $null $old)
     )
@@ -239,7 +270,49 @@ try {
     if (-not (Test-Path -LiteralPath $deferDir)) { throw 'Deferred cleanup deleted a directory belonging to a newer installation.' }
     & powershell.exe -NoProfile -Command (New-DeferredCleanup $deferDir $ownInstanceId) | Out-Null
     if (Test-Path -LiteralPath $deferDir) { throw 'Deferred cleanup did not remove its own installation directory.' }
+    if (@(Get-ChildItem -LiteralPath $env:TEMP -Filter ([IO.Path]::GetFileName($deferDir) + '.removed-*')).Count) {
+        throw 'Deferred cleanup left a quarantined copy of the removed installation behind.'
+    }
     'Deferred cleanup touched only the instance it belonged to.'
+
+    $raceDir = Join-Path $env:TEMP ('meenthropic-race-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($raceDir)
+    $removedInstanceId = [guid]::NewGuid().ToString('N')
+    $reinstalledInstanceId = [guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText((Join-Path $raceDir 'instance.id'), $removedInstanceId)
+    $gate = [Threading.Mutex]::new($false, 'Global\meenthropic-setup')
+    [void]$gate.WaitOne()
+    $child = Start-Process -FilePath (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -ArgumentList @('-NoProfile', '-NonInteractive', '-Command', (New-DeferredCleanup $raceDir $removedInstanceId)) `
+        -PassThru -WindowStyle Hidden
+    Start-Sleep -Seconds 2
+    Remove-Item -LiteralPath $raceDir -Recurse -Force
+    [void][IO.Directory]::CreateDirectory($raceDir)
+    [IO.File]::WriteAllText((Join-Path $raceDir 'instance.id'), $reinstalledInstanceId)
+    [IO.File]::WriteAllText((Join-Path $raceDir 'meenthropic-guard.exe'), 'reinstalled fixture')
+    $gate.ReleaseMutex()
+    $gate.Dispose()
+    if (-not $child.WaitForExit(30000)) { $child.Kill(); $child.Dispose(); throw 'The deferred cleanup did not finish after the reinstall.' }
+    $child.Dispose()
+    if (-not (Test-Path -LiteralPath (Join-Path $raceDir 'instance.id')) -or
+        (Get-Content -LiteralPath (Join-Path $raceDir 'instance.id') -Raw).Trim() -ne $reinstalledInstanceId) {
+        throw 'Deferred cleanup destroyed a copy that a reinstall had already replaced.'
+    }
+    Remove-Item -LiteralPath $raceDir -Recurse -Force
+    'Deferred cleanup stopped at the shared mutex gate when a reinstall replaced the old instance.'
+
+    $uninstallFunction = $guardScript.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-OwnedUninstall'
+    }, $true)
+    if (-not $uninstallFunction) { throw 'Invoke-OwnedUninstall is missing from Guard.ps1.' }
+    $uninstallBody = $uninstallFunction.Extent.Text
+    $launchIndex = $uninstallBody.IndexOf('Start-Process')
+    $entryIndex = $uninstallBody.IndexOf('Remove-OwnedUninstallEntry')
+    if ($launchIndex -lt 0 -or $entryIndex -lt 0 -or $launchIndex -gt $entryIndex) {
+        throw 'Uninstall must launch the deferred cleanup before removing the uninstall entry.'
+    }
+    'Uninstall keeps the Windows uninstall entry until the deferred cleanup has launched.'
 
     $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\meenthropic'
     $entryExisted = Test-Path -LiteralPath $key
