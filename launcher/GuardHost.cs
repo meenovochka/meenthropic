@@ -12,6 +12,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
 namespace Meenthropic {
@@ -105,7 +106,7 @@ namespace Meenthropic {
                 shell.Runspace = runspace;
                 shell.AddScript(ReadScript(script)).AddParameters(options);
                 var result = shell.Invoke();
-                if (shell.HadErrors) throw new InvalidOperationException(shell.Streams.Error[0].ToString());
+                if (shell.Streams.Error.Count != 0) throw new InvalidOperationException(shell.Streams.Error[0].ToString());
                 if (script == "WatchClaude.ps1") return "";
                 if (result.Count != 1 || !(result[0].BaseObject is string))
                     throw new InvalidOperationException("The guard returned an invalid response.");
@@ -115,26 +116,14 @@ namespace Meenthropic {
 
         [STAThread]
         private static int Main(string[] args) {
+            if (args.Length != 0 && args[0] == "--reply") return RunReply(args);
+            if (args.Length != 0 && args[0] == "--worker") return RunWorker(args);
             try {
-                string path = InstalledGuard.Verify();
-                if (!InstalledGuard.IsAdministrator() ||
-                    !String.Equals(path, Assembly.GetExecutingAssembly().Location, StringComparison.OrdinalIgnoreCase))
-                    return 2;
-
-                // Use the OS modules only. UAC and same-token children can inherit a user's PSModulePath.
-                Environment.SetEnvironmentVariable("PSModulePath", Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules"));
-                Environment.CurrentDirectory = Environment.SystemDirectory;
+                ConfigureHost();
                 var options = new Hashtable();
                 if (args.Length == 6 && args[0] == "--watch") {
                     ReadSession(args, 1, options, "WatchEvent");
                     Invoke("WatchClaude.ps1", options);
-                    return 0;
-                }
-                if (args.Length >= 2 && args[0] == "--worker") {
-                    ReadGuard(args, 1, options);
-                    options["Worker"] = new SwitchParameter(true);
-                    var data = Encoding.UTF8.GetBytes(Invoke("Guard.ps1", options));
-                    using (var output = Console.OpenStandardOutput()) output.Write(data, 0, data.Length);
                     return 0;
                 }
                 if (args.Length == 1 && args[0] == "--release") {
@@ -142,20 +131,78 @@ namespace Meenthropic {
                     string result = Invoke("Guard.ps1", options);
                     return result.Contains("\"Verified\":true") ? 0 : 1;
                 }
-                if (args.Length < 4 || args[0] != "--reply" || !PipeName.IsMatch(args[1])) return 2;
-                int requester = PositiveInt(args[2]);
-                string reply;
-                if (args.Length == 4 && args[3] == "StopClaude") {
-                    reply = Invoke("StopClaude.ps1", options);
-                } else {
-                    ReadGuard(args, 3, options);
-                    if (options.ContainsKey("LauncherPid") && (int)options["LauncherPid"] != requester) return 2;
-                    reply = Invoke("Guard.ps1", options);
-                }
-                GuardReply.Send(args[1], requester, reply);
-                return 0;
+                return 2;
             }
             catch { return 1; }
+        }
+
+        private static void ConfigureHost() {
+            if (!InstalledGuard.IsAdministrator())
+                throw new UnauthorizedAccessException("Подтвердите запрос UAC для meenthropic.");
+            string path = InstalledGuard.Verify();
+            if (!String.Equals(path, Assembly.GetExecutingAssembly().Location, StringComparison.OrdinalIgnoreCase))
+                throw new UnauthorizedAccessException("Запустите meenthropic из меню «Пуск».");
+            // Use the OS modules only. UAC and same-token children can inherit a user's PSModulePath.
+            Environment.SetEnvironmentVariable("PSModulePath", Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\Modules"));
+            Environment.CurrentDirectory = Environment.SystemDirectory;
+        }
+
+        private static string Failure(string message) {
+            if (message.Length > 384) message = message.Substring(0, 384) + "…";
+            return new JavaScriptSerializer().Serialize(new {
+                Armed = false, HasRules = true, Version = "", Verified = false, Stopped = false, Error = message
+            });
+        }
+
+        private static int RunReply(string[] args) {
+            if (args.Length < 4 || !PipeName.IsMatch(args[1])) return 2;
+            int requester;
+            try { requester = PositiveInt(args[2]); }
+            catch (ArgumentException) { return 2; }
+            try {
+                using (var channel = GuardReply.Connect(args[1], requester)) {
+                    string result;
+                    try {
+                        ConfigureHost();
+                        var options = new Hashtable();
+                        if (args.Length == 4 && args[3] == "StopClaude") {
+                            result = Invoke("StopClaude.ps1", options);
+                        } else {
+                            ReadGuard(args, 3, options);
+                            if (options.ContainsKey("LauncherPid") && (int)options["LauncherPid"] != requester)
+                                throw new UnauthorizedAccessException("Запрос защиты получен от другого процесса.");
+                            result = Invoke("Guard.ps1", options);
+                        }
+                        if (Encoding.UTF8.GetByteCount(result) > GuardReply.MaxReplyBytes)
+                            result = Failure("Ответ административного компонента превышает допустимый размер.");
+                    } catch (Exception error) {
+                        result = Failure(error.GetBaseException().Message);
+                    }
+                    GuardReply.Write(channel, result);
+                }
+                return 0;
+            } catch (UnauthorizedAccessException) { return 3; }
+              catch (TimeoutException) { return 4; }
+              catch { return 5; }
+        }
+
+        private static int RunWorker(string[] args) {
+            if (args.Length < 2) return 2;
+            string result;
+            try {
+                ConfigureHost();
+                var options = new Hashtable();
+                ReadGuard(args, 1, options);
+                options["Worker"] = new SwitchParameter(true);
+                result = Invoke("Guard.ps1", options);
+            } catch (Exception error) {
+                result = Failure(error.GetBaseException().Message);
+            }
+            try {
+                var data = Encoding.UTF8.GetBytes(result);
+                using (var output = Console.OpenStandardOutput()) output.Write(data, 0, data.Length);
+                return 0;
+            } catch (IOException) { return 1; }
         }
 
         private static void ReadGuard(string[] args, int offset, Hashtable options) {

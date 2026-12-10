@@ -284,8 +284,13 @@ function Stop-PolicyInspection {
     finally { $job.Process.Dispose() }
 }
 
+function Get-InstalledGuard {
+    try { [Meenthropic.InstalledGuard]::Verify() }
+    catch [IO.FileNotFoundException] { throw $_.Exception.GetBaseException().Message }
+}
+
 function Start-GuardRequest([string[]]$Options) {
-    $helper = [Meenthropic.InstalledGuard]::Verify()
+    $helper = Get-InstalledGuard
     $reply = [Meenthropic.GuardReply]::new()
     try {
         $process = Start-Process -FilePath $helper -WorkingDirectory ([Environment]::SystemDirectory) -Verb RunAs -PassThru `
@@ -298,7 +303,14 @@ function Start-GuardRequest([string[]]$Options) {
 }
 
 function Read-GuardReply($Request) {
-    if ($Request.Process.ExitCode -ne 0) { throw 'Административный компонент не подтвердил операцию.' }
+    switch ($Request.Process.ExitCode) {
+        0 { break }
+        2 { throw 'Административный компонент отклонил запрос. Переустановите meenthropic через Setup.exe.' }
+        3 { throw 'Windows отказала административному компоненту в доступе к каналу ответа.' }
+        4 { throw 'Административный компонент не дождался канала ответа Windows.' }
+        5 { throw 'Не удалось передать ответ административного компонента в окно meenthropic.' }
+        default { throw "Административный компонент завершился без ответа. Код $($Request.Process.ExitCode)." }
+    }
     $Request.Reply.Read($Request.Process.Id) | ConvertFrom-Json
 }
 
@@ -589,6 +601,7 @@ $ui.Connect.Add_Click({
     $script:startingConnection = $true
     $script:connectionFailed = $false
     try {
+        $null = Get-InstalledGuard
         $ui.Message.Text = 'Запускаю сетевое ядро и проверяю Windows.'
         Update-View
         $window.Dispatcher.Invoke([Action]{}, [Windows.Threading.DispatcherPriority]::Render)

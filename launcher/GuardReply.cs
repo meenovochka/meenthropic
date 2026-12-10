@@ -9,7 +9,8 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Meenthropic {
     public sealed class GuardReply : IDisposable {
-        private const int MaxReplyBytes = 3072;
+        internal const int MaxReplyBytes = 3072;
+        private const PipeAccessRights ReplyRights = PipeAccessRights.WriteData | PipeAccessRights.ReadAttributes | PipeAccessRights.Synchronize;
         private readonly NamedPipeServerStream pipe;
         private readonly IAsyncResult connection;
 
@@ -28,7 +29,7 @@ namespace Meenthropic {
             using (var identity = WindowsIdentity.GetCurrent())
                 permissions.AddAccessRule(new PipeAccessRule(identity.User, PipeAccessRights.FullControl, AccessControlType.Allow));
             permissions.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-                PipeAccessRights.Write, AccessControlType.Allow));
+                ReplyRights, AccessControlType.Allow));
             pipe = new NamedPipeServerStream(Name, PipeDirection.In, 1, PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous, 4096, 0, permissions);
             try { connection = pipe.BeginWaitForConnection(null, null); }
@@ -56,16 +57,28 @@ namespace Meenthropic {
         }
 
         public static void Send(string name, int expectedServerPid, string value) {
-            byte[] data = Encoding.UTF8.GetBytes(value);
-            if (data.Length > MaxReplyBytes) throw new IOException("The guard reply is too large.");
-            using (var client = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.None,
-                TokenImpersonationLevel.Identification)) {
+            using (var client = Connect(name, expectedServerPid)) Write(client, value);
+        }
+
+        internal static NamedPipeClientStream Connect(string name, int expectedServerPid) {
+            var client = new NamedPipeClientStream(".", name, ReplyRights, PipeOptions.None,
+                TokenImpersonationLevel.Identification, HandleInheritability.None);
+            try {
                 client.Connect(3000);
                 uint id;
                 if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out id) || id != (uint)expectedServerPid)
                     throw new UnauthorizedAccessException("Wrong guard requester.");
-                client.Write(data, 0, data.Length);
+                return client;
+            } catch {
+                client.Dispose();
+                throw;
             }
+        }
+
+        internal static void Write(NamedPipeClientStream client, string value) {
+            byte[] data = Encoding.UTF8.GetBytes(value);
+            if (data.Length > MaxReplyBytes) throw new IOException("The guard reply is too large.");
+            client.Write(data, 0, data.Length);
         }
 
         public void Dispose() { pipe.Dispose(); }
