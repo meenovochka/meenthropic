@@ -396,6 +396,15 @@ func (s *stuckDNSWriter) Close() error {
 	return nil
 }
 
+type udpDNSStub struct {
+	dns.ResponseWriter
+	rcode int
+}
+
+func (s *udpDNSStub) LocalAddr() net.Addr { return &net.UDPAddr{} }
+
+func (s *udpDNSStub) WriteMsg(m *dns.Msg) error { s.rcode = m.Rcode; return nil }
+
 func TestTransportChangeIgnoresStuckDNSWrite(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
 	log, err := openConnectionLog(logPath, connectionLogLimit)
@@ -405,8 +414,16 @@ func TestTransportChangeIgnoresStuckDNSWrite(t *testing.T) {
 	defer log.close()
 	stub := &stuckDNSWriter{entered: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{})}
 	t.Cleanup(func() { stub.once.Do(func() { close(stub.release) }) })
-	r := runtime{log: log, resolvers: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, stack: testStack{connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+	var dialsMu sync.Mutex
+	dials := 0
+	countDial := func() {
+		dialsMu.Lock()
+		defer dialsMu.Unlock()
+		dials++
+	}
+	r := runtime{log: log, maxDNS: 1, resolvers: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, stack: testStack{connect: func(ctx context.Context, network, address string) (net.Conn, error) {
 		if address == "1.1.1.1:53" {
+			countDial()
 			return nxdomainStack{}.DialContext(ctx, network, address)
 		}
 		upstream, remote := net.Pipe()
@@ -454,8 +471,78 @@ func TestTransportChangeIgnoresStuckDNSWrite(t *testing.T) {
 	}
 	select {
 	case <-served:
+		t.Fatal("the transport change released the DNS handler before the write finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+	select {
+	case <-stub.closed:
+		t.Fatal("the DNS writer was closed while the write was in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	second := &dnsStub{}
+	r.serveDNS(second, new(dns.Msg).SetQuestion("example.com.", dns.TypeA))
+	if second.rcode != dns.RcodeServerFailure {
+		t.Fatalf("the held DNS slot returned %d instead of SERVFAIL", second.rcode)
+	}
+	dialsMu.Lock()
+	n := dials
+	dialsMu.Unlock()
+	if n != 1 {
+		t.Fatalf("the second DNS query dialed while the slot was held: %d dials", n)
+	}
+	stub.once.Do(func() { close(stub.release) })
+	select {
+	case <-served:
 	case <-time.After(2 * time.Second):
-		t.Fatal("the stuck DNS write was never aborted")
+		t.Fatal("the held DNS write never finished after release")
+	}
+	next := &udpDNSStub{}
+	r.serveDNS(next, new(dns.Msg).SetQuestion("example.com.", dns.TypeA))
+	if next.rcode != dns.RcodeNameError {
+		t.Fatalf("the next UDP query after the release returned %d", next.rcode)
+	}
+	dialsMu.Lock()
+	n = dials
+	dialsMu.Unlock()
+	if n != 2 {
+		t.Fatalf("the released DNS slot was not reused: %d dials", n)
+	}
+}
+
+func TestDNSWriteDeadlineBoundsStuckTCPWrite(t *testing.T) {
+	raw, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	wrapped := dnsWriteListener{raw}
+	client, err := net.Dial("tcp4", raw.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	server, err := wrapped.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64<<10)
+		var err error
+		for i := 0; i < 512 && err == nil; i++ {
+			_, err = server.Write(buf)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		var timedOut net.Error
+		if err == nil || !errors.As(err, &timedOut) || !timedOut.Timeout() {
+			t.Fatalf("the write to the client that never reads ended with %v", err)
+		}
+	case <-time.After(dnsWriteBudget + 5*time.Second):
+		t.Fatal("the TCP write was not bounded by the deadline")
 	}
 }
 

@@ -284,7 +284,7 @@ func run() error {
 	defer proxyServer.Close()
 	defer controlServer.Close()
 	udpDNS := &dns.Server{PacketConn: udp, Handler: dns.HandlerFunc(r.serveDNS), UDPSize: 1232}
-	tcpDNS := &dns.Server{Listener: tcp, Handler: dns.HandlerFunc(r.serveDNS)}
+	tcpDNS := &dns.Server{Listener: dnsWriteListener{tcp}, Handler: dns.HandlerFunc(r.serveDNS)}
 	failures := make(chan string, 4)
 	go func() { _ = proxyServer.Serve(proxy); failures <- "local proxy stopped" }()
 	go func() { _ = controlServer.Serve(control); failures <- "local controls stopped" }()

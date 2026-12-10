@@ -51,7 +51,6 @@ type runtime struct {
 	accepted      uint64
 	verified      time.Time
 	verifiedProbe string
-	dnsWatch      chan struct{}
 	dnsActive     int
 	maxSessions   int
 	maxDNS        int
@@ -80,10 +79,6 @@ func (r *runtime) invalidateTransport() {
 	// Every route change bumps the generation so DNS answers and HTTPS proofs
 	// captured before the change cannot be presented as current afterwards.
 	r.generation++
-	if r.dnsWatch != nil {
-		close(r.dnsWatch)
-		r.dnsWatch = make(chan struct{})
-	}
 	r.disableLocked()
 }
 
@@ -480,11 +475,7 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 	}
 	defer r.endDNS()
 	r.mu.Lock()
-	generation, watch := r.generation, r.dnsWatch
-	if watch == nil {
-		watch = make(chan struct{})
-		r.dnsWatch = watch
-	}
+	generation := r.generation
 	r.mu.Unlock()
 	answer, err := r.exchange(req)
 	if err != nil {
@@ -503,10 +494,10 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
-	r.writeAnswer(w, req, answer, watch)
+	r.writeAnswer(w, req, answer)
 }
 
-func (r *runtime) writeAnswer(w dns.ResponseWriter, req *dns.Msg, answer *dns.Msg, watch chan struct{}) {
+func (r *runtime) writeAnswer(w dns.ResponseWriter, req *dns.Msg, answer *dns.Msg) {
 	if w.LocalAddr().Network() == "udp" {
 		size := dns.MinMsgSize
 		if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > size {
@@ -514,16 +505,36 @@ func (r *runtime) writeAnswer(w dns.ResponseWriter, req *dns.Msg, answer *dns.Ms
 		}
 		answer.Truncate(size)
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = w.WriteMsg(answer)
-	}()
-	select {
-	case <-done:
-	case <-watch:
-		_ = w.Close()
+	_ = w.WriteMsg(answer)
+}
+
+const dnsWriteBudget = 2 * time.Second
+
+type dnsWriteConn struct {
+	net.Conn
+}
+
+func (c *dnsWriteConn) Write(p []byte) (int, error) {
+	if err := c.Conn.SetWriteDeadline(time.Now().Add(dnsWriteBudget)); err != nil {
+		return 0, err
 	}
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.Conn.Close()
+	}
+	return n, err
+}
+
+type dnsWriteListener struct {
+	net.Listener
+}
+
+func (l dnsWriteListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &dnsWriteConn{Conn: conn}, nil
 }
 
 func (r *runtime) beginDNS() bool {
