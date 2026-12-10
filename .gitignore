@@ -6,3 +6,9 @@ obj/
 profile.json
 *.qcow2
 *.iso
+
+# Local project handoff
+/AGENTS.md
+/BUGS.md
+/ROADMAP.md
+/PROJECT_STATE.md
