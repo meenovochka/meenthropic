@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -495,5 +496,560 @@ func TestVerifyRejectsGenerationChangedDuringHTTPS(t *testing.T) {
 	r.mu.Unlock()
 	if !verified.IsZero() {
 		t.Fatal("a proof captured before the generation change was accepted")
+	}
+}
+
+func controlPost(t *testing.T, r *runtime, endpoint string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, endpoint, nil)
+	req.Header.Set("Authorization", "Bearer test")
+	response := httptest.NewRecorder()
+	r.control("test").ServeHTTP(response, req)
+	return response
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type sequencingStatus struct {
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	calls   int
+}
+
+func (s *sequencingStatus) RoundTrip(*http.Request) (*http.Response, error) {
+	s.mu.Lock()
+	s.calls++
+	first := s.calls == 1
+	s.mu.Unlock()
+	if first {
+		close(s.entered)
+		<-s.release
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Header: make(http.Header)}, nil
+	}
+	return nil, errors.New("tunnel unavailable")
+}
+
+type nxdomainStack struct{}
+
+func (nxdomainStack) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	client, peer := net.Pipe()
+	go func() {
+		defer peer.Close()
+		buf := make([]byte, 4096)
+		n, err := peer.Read(buf)
+		if err != nil || n < 2 {
+			return
+		}
+		msg := new(dns.Msg)
+		if err := msg.Unpack(buf[2:n]); err != nil {
+			return
+		}
+		reply := new(dns.Msg).SetReply(msg)
+		reply.Rcode = dns.RcodeNameError
+		packed, err := reply.Pack()
+		if err != nil {
+			return
+		}
+		var header [2]byte
+		binary.BigEndian.PutUint16(header[:], uint16(len(packed)))
+		_, _ = peer.Write(append(header[:], packed...))
+	}()
+	return client, nil
+}
+
+type closeTracker struct {
+	net.Conn
+	mu         sync.Mutex
+	closes     int
+	halfCloses int
+}
+
+func (c *closeTracker) Close() error {
+	c.mu.Lock()
+	c.closes++
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *closeTracker) CloseWrite() error {
+	c.mu.Lock()
+	c.halfCloses++
+	c.mu.Unlock()
+	return nil
+}
+
+func eventResults(t *testing.T, path string) []string {
+	t.Helper()
+	results := make([]string, 0)
+	for _, event := range readConnectionEvents(t, path) {
+		results = append(results, event.Result)
+	}
+	return results
+}
+
+func TestRejectProbeClearsChallengeForStrictSingleUse(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	r := runtime{log: log, resolvers: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, stack: nxdomainStack{}, probeClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("tunnel unavailable")
+	})}}
+	prepare := controlPost(t, &r, "/prepare")
+	if prepare.Code != http.StatusOK {
+		t.Fatalf("prepare returned %d", prepare.Code)
+	}
+	var state controlState
+	if err := json.Unmarshal(prepare.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	r.mu.Lock()
+	r.probeSeen, r.probeIssued, r.probeUsed = true, time.Now(), false
+	r.mu.Unlock()
+	if failed := controlPost(t, &r, "/verify"); failed.Code != http.StatusBadGateway {
+		t.Fatalf("the failed verification returned %d", failed.Code)
+	}
+	r.mu.Lock()
+	probeDNS := r.probeDNS
+	r.mu.Unlock()
+	if probeDNS != "" {
+		t.Fatal("the rejected challenge survived rejectProbe")
+	}
+	r.serveDNS(&dnsStub{}, new(dns.Msg).SetQuestion(state.Probe, dns.TypeA))
+	if r.state().DNS {
+		t.Fatal("the rejected challenge was reactivated by a repeated query")
+	}
+	if again := controlPost(t, &r, "/verify"); again.Code != http.StatusConflict {
+		t.Fatalf("the reactivated challenge returned %d", again.Code)
+	}
+}
+
+func TestVerifyRejectsChallengeWithoutIssuedTime(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	r := runtime{log: log}
+	r.mu.Lock()
+	r.probeDNS, r.probeSeen = "orphan.example.com.", true
+	r.mu.Unlock()
+	if response := controlPost(t, &r, "/verify"); response.Code != http.StatusConflict {
+		t.Fatalf("the unissued challenge returned %d", response.Code)
+	}
+	r.mu.Lock()
+	probeDNS, seen := r.probeDNS, r.probeSeen
+	r.mu.Unlock()
+	if probeDNS != "" || seen {
+		t.Fatal("the unissued challenge was not rejected")
+	}
+	if !slices.Contains(eventResults(t, logPath), "probe_not_issued") {
+		t.Fatalf("the journal is missing probe_not_issued: %v", eventResults(t, logPath))
+	}
+}
+
+func TestVerifyRejectsChallengeExpiringDuringHTTPS(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := runtime{log: log, clock: clock, probeClient: &http.Client{Transport: gateStatus{entered, release}}}
+	if prepare := controlPost(t, &r, "/prepare"); prepare.Code != http.StatusOK {
+		t.Fatalf("prepare returned %d", prepare.Code)
+	}
+	r.mu.Lock()
+	r.probeSeen, r.probeUsed = true, false
+	r.mu.Unlock()
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/verify", nil)
+		req.Header.Set("Authorization", "Bearer test")
+		response := httptest.NewRecorder()
+		r.control("test").ServeHTTP(response, req)
+		first <- response
+	}()
+	<-entered
+	mu.Lock()
+	now = now.Add(probeChallengeLifetime + time.Second)
+	mu.Unlock()
+	close(release)
+	if response := <-first; response.Code != http.StatusConflict {
+		t.Fatalf("the challenge expired during HTTPS but returned %d", response.Code)
+	}
+	r.mu.Lock()
+	verified := r.verified
+	r.mu.Unlock()
+	if !verified.IsZero() {
+		t.Fatal("a challenge that expired during HTTPS was accepted")
+	}
+}
+
+func TestVerifyFailureAfterSuccessKeepsProof(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	r := runtime{log: log, probeClient: &http.Client{Transport: staticStatus(http.StatusOK)}}
+	if prepare := controlPost(t, &r, "/prepare"); prepare.Code != http.StatusOK {
+		t.Fatalf("prepare returned %d", prepare.Code)
+	}
+	r.mu.Lock()
+	r.probeSeen, r.probeIssued, r.probeUsed = true, time.Now(), false
+	r.mu.Unlock()
+	if success := controlPost(t, &r, "/verify"); success.Code != http.StatusOK {
+		t.Fatalf("the first verification returned %d", success.Code)
+	}
+	r.mu.Lock()
+	r.probeClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("tunnel unavailable")
+	})}
+	r.mu.Unlock()
+	if replay := controlPost(t, &r, "/verify"); replay.Code != http.StatusConflict {
+		t.Fatalf("the failing replay returned %d", replay.Code)
+	}
+	if unlock := controlPost(t, &r, "/unlock"); unlock.Code != http.StatusOK {
+		t.Fatalf("the established proof no longer unlocks: %d", unlock.Code)
+	}
+	if !r.state().Unlocked {
+		t.Fatal("the proof did not unlock the network")
+	}
+	if !slices.Contains(eventResults(t, logPath), "probe_replayed") {
+		t.Fatalf("the journal is missing probe_replayed: %v", eventResults(t, logPath))
+	}
+}
+
+func TestVerifyFailureRacingInFlightSuccess(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	r := runtime{log: log, probeClient: &http.Client{Transport: &sequencingStatus{entered: entered, release: release}}}
+	r.enableLocked()
+	if prepare := controlPost(t, &r, "/prepare"); prepare.Code != http.StatusOK {
+		t.Fatalf("prepare returned %d", prepare.Code)
+	}
+	r.mu.Lock()
+	r.probeSeen, r.probeUsed = true, false
+	r.mu.Unlock()
+	first := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/verify", nil)
+		req.Header.Set("Authorization", "Bearer test")
+		response := httptest.NewRecorder()
+		r.control("test").ServeHTTP(response, req)
+		first <- response
+	}()
+	<-entered
+	if second := controlPost(t, &r, "/verify"); second.Code != http.StatusBadGateway {
+		t.Fatalf("the racing failure returned %d", second.Code)
+	}
+	close(release)
+	if response := <-first; response.Code != http.StatusConflict {
+		t.Fatalf("the in-flight verification returned %d after the challenge was rejected", response.Code)
+	}
+	r.mu.Lock()
+	verified := r.verified
+	r.mu.Unlock()
+	if !verified.IsZero() {
+		t.Fatal("a verification that raced a rejected challenge was accepted")
+	}
+	if r.state().Unlocked {
+		t.Fatal("the rejected challenge left the network unlocked")
+	}
+}
+
+func TestHalfCloseThroughIdleConn(t *testing.T) {
+	tracked, remote := net.Pipe()
+	recorder := &closeTracker{Conn: tracked}
+	wrapped := &idleConn{Conn: recorder, activity: newTunnelActivity(nil)}
+	observed := make(chan string, 2)
+	go func() {
+		buf := make([]byte, len("payload"))
+		if _, err := io.ReadFull(remote, buf); err == nil {
+			observed <- string(buf)
+		} else {
+			observed <- "read error"
+		}
+		_ = remote.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if _, err := remote.Read(make([]byte, 1)); err == nil || !errors.Is(err, os.ErrDeadlineExceeded) {
+			observed <- "closed"
+		}
+		close(observed)
+	}()
+	if count := copyHalf(wrapped, strings.NewReader("payload"), remote); count != int64(len("payload")) {
+		t.Fatalf("half close copied %d bytes", count)
+	}
+	recorder.mu.Lock()
+	half, full := recorder.halfCloses, recorder.closes
+	recorder.mu.Unlock()
+	if half != 1 || full != 0 {
+		t.Fatalf("half close was not forwarded: %d half, %d full", half, full)
+	}
+	if got := <-observed; got != "payload" {
+		t.Fatalf("the peer observed %q after the half close", got)
+	}
+	remote.Close()
+
+	plain, peer := net.Pipe()
+	wrappedPlain := &idleConn{Conn: plain, activity: newTunnelActivity(nil)}
+	peerState := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len("payload"))
+		if _, err := io.ReadFull(peer, buf); err != nil {
+			peerState <- err
+			return
+		}
+		if _, err := peer.Read(make([]byte, 1)); err == nil {
+			peerState <- errors.New("the peer stayed open after the full close")
+			return
+		}
+		peerState <- nil
+	}()
+	copyHalf(wrappedPlain, strings.NewReader("payload"), peer)
+	if err := <-peerState; err != nil {
+		t.Fatalf("the destination without half-close support was not fully closed: %v", err)
+	}
+	peer.Close()
+}
+
+func TestIdleBudgetTracksSharedSessionActivity(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	var mu sync.Mutex
+	now := time.Now()
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(delta time.Duration) {
+		mu.Lock()
+		now = now.Add(delta)
+		mu.Unlock()
+	}
+	payload := make(chan string, 1)
+	r := runtime{log: log, idle: 2 * time.Minute, clock: clock, stack: testStack{connect: func(context.Context, string, string) (net.Conn, error) {
+		upstream, remote := net.Pipe()
+		go func() {
+			buf := make([]byte, len("payload"))
+			if _, err := io.ReadFull(remote, buf); err == nil {
+				payload <- string(buf)
+			}
+			_, _ = io.Copy(io.Discard, remote)
+		}()
+		return upstream, nil
+	}}}
+	r.enableLocked()
+	proxy, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.proxy(pipeWriter{httptest.NewRecorder(), proxy}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	reader := bufio.NewReader(client)
+	if line, _ := reader.ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the session was not established: %q", line)
+	}
+	if line, _ := reader.ReadString('\n'); line != "\r\n" {
+		t.Fatalf("unexpected proxy header %q", line)
+	}
+	advance(90 * time.Second)
+	go func() { _, _ = client.Write([]byte("payload")) }()
+	select {
+	case got := <-payload:
+		if got != "payload" {
+			t.Fatalf("the tunnel delivered %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the one-way client traffic did not traverse the tunnel")
+	}
+	r.expireIdle(clock().Add(30 * time.Second))
+	select {
+	case <-done:
+		t.Fatal("the idle sweep closed a session with recent one-way traffic")
+	case <-time.After(100 * time.Millisecond):
+	}
+	r.expireIdle(clock().Add(2*time.Minute + time.Second))
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the idle session was not closed after the budget")
+	}
+	_ = client.Close()
+}
+
+func TestDialTimeoutReleasesSessionSlot(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	r := runtime{log: log, maxSessions: 1, dialTimeout: 100 * time.Millisecond, stack: testStack{connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}}
+	r.enableLocked()
+	response := httptest.NewRecorder()
+	r.proxy(response, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	if response.Code != http.StatusBadGateway {
+		t.Fatalf("the timed-out dial returned %d", response.Code)
+	}
+	events := readConnectionEvents(t, logPath)
+	if len(events) == 0 || events[len(events)-1].Result != "dial_timeout" {
+		t.Fatalf("the journal is missing the dial timeout: %+v", events)
+	}
+	r.stack = testStack{connect: func(context.Context, string, string) (net.Conn, error) {
+		upstream, remote := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, remote)
+			_ = remote.Close()
+		}()
+		return upstream, nil
+	}}
+	proxy, client := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.proxy(pipeWriter{httptest.NewRecorder(), proxy}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	if line, _ := bufio.NewReader(client).ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the released session slot did not admit a new tunnel: %q", line)
+	}
+	_ = client.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second session did not finish after the client closed")
+	}
+}
+
+func TestGenerationChangeInvalidatesPendingConnect(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	dialed := make(chan struct{})
+	gate := make(chan struct{})
+	defer close(gate)
+	r := runtime{log: log, maxSessions: 1, stack: testStack{connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+		close(dialed)
+		select {
+		case <-gate:
+			upstream, remote := net.Pipe()
+			go func() {
+				_, _ = io.Copy(io.Discard, remote)
+				_ = remote.Close()
+			}()
+			return upstream, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}}
+	r.enableLocked()
+	response := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.proxy(response, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	<-dialed
+	r.invalidateTransport()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the pending CONNECT survived the generation change")
+	}
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the invalidated CONNECT returned %d", response.Code)
+	}
+	if r.state().Unlocked {
+		t.Fatal("the generation change left the network unlocked")
+	}
+	events := readConnectionEvents(t, logPath)
+	if len(events) == 0 || events[len(events)-1].Result != "locked" {
+		t.Fatalf("the journal is missing the locked CONNECT: %+v", events)
+	}
+}
+
+func TestSessionLimitFollowsActiveSelection(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	r := runtime{log: log, maxSessions: 1, stack: testStack{connect: func(context.Context, string, string) (net.Conn, error) {
+		upstream, remote := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, remote)
+			_ = remote.Close()
+		}()
+		return upstream, nil
+	}}}
+	r.enableLocked()
+	establish := func() (chan struct{}, net.Conn) {
+		proxy, client := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.proxy(pipeWriter{httptest.NewRecorder(), proxy}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+		}()
+		return done, client
+	}
+	done1, client1 := establish()
+	if line, _ := bufio.NewReader(client1).ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the first session was not established: %q", line)
+	}
+	refused := httptest.NewRecorder()
+	r.proxy(refused, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	if refused.Code != http.StatusTooManyRequests {
+		t.Fatalf("the saturated selection returned %d", refused.Code)
+	}
+	r.invalidateTransport()
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the old selection kept its session after invalidation")
+	}
+	r.enableLocked()
+	done2, client2 := establish()
+	if line, _ := bufio.NewReader(client2).ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the new selection did not admit a tunnel: %q", line)
+	}
+	_ = client2.Close()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second session did not finish after the client closed")
 	}
 }

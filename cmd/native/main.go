@@ -61,7 +61,7 @@ func (r *runtime) control(key string) http.Handler {
 			r.mu.Lock()
 			r.probeDNS = hex.EncodeToString(nonce) + ".example.com."
 			r.probeSeen = false
-			r.probeIssued = time.Now()
+			r.probeIssued = r.now()
 			r.probeUsed = false
 			state := controlState{Unlocked: r.active != nil, Probe: r.probeDNS}
 			r.mu.Unlock()
@@ -72,9 +72,12 @@ func (r *runtime) control(key string) http.Handler {
 			challenge, seen, used, issued, generation := r.probeDNS, r.probeSeen, r.probeUsed, r.probeIssued, r.generation
 			r.mu.Unlock()
 			result := "dns_not_observed"
-			if used {
+			switch {
+			case used:
 				result = "probe_replayed"
-			} else if !issued.IsZero() && time.Since(issued) >= probeChallengeLifetime {
+			case issued.IsZero():
+				result = "probe_not_issued"
+			case r.now().Sub(issued) >= probeChallengeLifetime:
 				result = "probe_expired"
 			}
 			if !seen || used || result != "dns_not_observed" {
@@ -95,9 +98,11 @@ func (r *runtime) control(key string) http.Handler {
 				return
 			}
 			r.mu.Lock()
-			current := r.probeDNS == challenge && r.probeSeen && !r.probeUsed && r.generation == generation
+			now := r.now()
+			current := challenge != "" && r.probeDNS == challenge && r.probeSeen && !r.probeUsed && !issued.IsZero() &&
+				r.generation == generation && now.Sub(issued) < probeChallengeLifetime
 			if current {
-				r.verified = time.Now()
+				r.verified = now
 				r.verifiedProbe = challenge
 				r.probeUsed = true
 			}
@@ -113,7 +118,7 @@ func (r *runtime) control(key string) http.Handler {
 			return
 		case "POST /unlock":
 			r.mu.Lock()
-			proved := r.probeSeen && r.verifiedProbe == r.probeDNS && !r.verified.IsZero() && time.Since(r.verified) < proofLifetime
+			proved := r.probeSeen && r.verifiedProbe == r.probeDNS && !r.verified.IsZero() && r.now().Sub(r.verified) < proofLifetime
 			proved = proved && (r.tailscale == nil || r.tailscale.Snapshot().Ready)
 			if proved {
 				r.enableLocked()

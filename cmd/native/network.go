@@ -22,6 +22,7 @@ type selection struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	conns    map[net.Conn]struct{}
+	tunnels  map[*tunnelActivity]net.Conn
 	sessions int
 }
 
@@ -36,6 +37,7 @@ type runtime struct {
 	route         string
 	resolvers     []netip.Addr
 	mu            sync.Mutex
+	dnsMu         sync.Mutex
 	active        *selection
 	probeDNS      string
 	probeSeen     bool
@@ -49,12 +51,23 @@ type runtime struct {
 	maxSessions   int
 	maxDNS        int
 	idle          time.Duration
+	dialTimeout   time.Duration
+	clock         func() time.Time
 	probeClient   *http.Client
 	log           *connectionLog
 	nextConn      atomic.Uint64
 }
 
+func (r *runtime) now() time.Time {
+	if r.clock != nil {
+		return r.clock()
+	}
+	return time.Now()
+}
+
 func (r *runtime) invalidateTransport() {
+	r.dnsMu.Lock()
+	defer r.dnsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.probeDNS, r.verifiedProbe = "", ""
@@ -70,7 +83,7 @@ func (r *runtime) invalidateTransport() {
 func (r *runtime) enableLocked() {
 	if r.active == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		r.active = &selection{ctx: ctx, cancel: cancel, conns: make(map[net.Conn]struct{})}
+		r.active = &selection{ctx: ctx, cancel: cancel, conns: make(map[net.Conn]struct{}), tunnels: make(map[*tunnelActivity]net.Conn)}
 	}
 }
 
@@ -128,46 +141,92 @@ func (r *runtime) expireIdle(now time.Time) {
 	if r.active == nil {
 		return
 	}
-	for c := range r.active.conns {
-		if tracked, ok := c.(*idleConn); ok && now.Sub(time.Unix(0, tracked.lastActivity.Load())) >= budget {
+	for activity, c := range r.active.tunnels {
+		if now.Sub(time.Unix(0, activity.last.Load())) >= budget {
 			_ = c.Close()
 		}
 	}
 }
 
-// idleConn records traffic timestamps so expireIdle can close abandoned
-// tunnels without disturbing sessions that are still carrying data.
-type idleConn struct {
-	net.Conn
-	lastActivity atomic.Int64
+type tunnelActivity struct {
+	clock func() time.Time
+	last  atomic.Int64
 }
 
-func newIdleConn(c net.Conn) *idleConn {
-	conn := &idleConn{Conn: c}
-	conn.lastActivity.Store(time.Now().UnixNano())
-	return conn
+func newTunnelActivity(clock func() time.Time) *tunnelActivity {
+	activity := &tunnelActivity{clock: clock}
+	activity.touch()
+	return activity
+}
+
+func (a *tunnelActivity) touch() {
+	a.last.Store(a.now().UnixNano())
+}
+
+func (a *tunnelActivity) now() time.Time {
+	if a.clock != nil {
+		return a.clock()
+	}
+	return time.Now()
+}
+
+// idleConn records completed traffic on the shared activity of its CONNECT
+// session and forwards CloseWrite so TCP half-close semantics survive.
+type idleConn struct {
+	net.Conn
+	activity *tunnelActivity
 }
 
 func (c *idleConn) Read(p []byte) (int, error) {
-	c.lastActivity.Store(time.Now().UnixNano())
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.activity.touch()
+	}
+	return n, err
 }
 
 func (c *idleConn) Write(p []byte) (int, error) {
-	c.lastActivity.Store(time.Now().UnixNano())
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.activity.touch()
+	}
+	return n, err
+}
+
+func (c *idleConn) CloseWrite() error {
+	half, ok := c.Conn.(interface{ CloseWrite() error })
+	if !ok {
+		return errHalfCloseUnsupported
+	}
+	return half.CloseWrite()
+}
+
+var errHalfCloseUnsupported = errors.New("half close is not supported")
+
+type activityReader struct {
+	reader   io.Reader
+	activity *tunnelActivity
+}
+
+func (a activityReader) Read(p []byte) (int, error) {
+	n, err := a.reader.Read(p)
+	if n > 0 {
+		a.activity.touch()
+	}
+	return n, err
 }
 
 func (r *runtime) rejectProbe(challenge string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.probeDNS == challenge {
-		r.verified = time.Time{}
-		r.verifiedProbe = ""
-		r.probeSeen = false
-		r.probeIssued, r.probeUsed = time.Time{}, false
-		r.disableLocked()
+	if r.probeDNS != challenge || r.probeUsed {
+		return
 	}
+	r.probeDNS, r.verifiedProbe = "", ""
+	r.probeSeen = false
+	r.probeIssued, r.probeUsed = time.Time{}, false
+	r.verified = time.Time{}
+	r.disableLocked()
 }
 
 // reserveSession claims one tunnel slot for the active selection. The second
@@ -214,6 +273,33 @@ func (r *runtime) remove(s *selection, c net.Conn) {
 	delete(s.conns, c)
 }
 
+func (r *runtime) trackTunnel(s *selection, upstream, client net.Conn, activity *tunnelActivity) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active != s {
+		return false
+	}
+	s.conns[upstream] = struct{}{}
+	s.conns[client] = struct{}{}
+	s.tunnels[activity] = upstream
+	return true
+}
+
+func (r *runtime) removeTunnel(s *selection, upstream, client net.Conn, activity *tunnelActivity) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(s.conns, upstream)
+	delete(s.conns, client)
+	delete(s.tunnels, activity)
+}
+
+func (r *runtime) dialBudget() time.Duration {
+	if r.dialTimeout > 0 {
+		return r.dialTimeout
+	}
+	return 12 * time.Second
+}
+
 func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 	if req.Method != http.MethodConnect {
 		http.Error(w, "CONNECT required", http.StatusMethodNotAllowed)
@@ -246,7 +332,7 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	defer r.releaseSession(s)
-	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, r.dialBudget())
 	upstream, err := r.stack.DialContext(ctx, "tcp", target)
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
 	cancel()
@@ -260,13 +346,9 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
-	upstream = newIdleConn(upstream)
+	activity := newTunnelActivity(r.now)
+	upstream = &idleConn{Conn: upstream, activity: activity}
 	defer upstream.Close()
-	if !r.track(s, upstream) {
-		reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
-		return
-	}
-	defer r.remove(s, upstream)
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
 		reject(http.StatusInternalServerError, "proxy_unavailable", "proxy connection unavailable")
@@ -278,14 +360,14 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		r.log.write(event)
 		return
 	}
-	client = newIdleConn(client)
+	client = &idleConn{Conn: client, activity: activity}
 	defer client.Close()
-	if !r.track(s, client) {
+	if !r.trackTunnel(s, upstream, client, activity) {
 		event.Result = "locked"
 		r.log.write(event)
 		return
 	}
-	defer r.remove(s, client)
+	defer r.removeTunnel(s, upstream, client, activity)
 	_ = client.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
 	if _, err := buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || buffered.Flush() != nil {
@@ -299,10 +381,10 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 	event.Status, event.Result = http.StatusOK, "established"
 	event.ElapsedMS = time.Since(started).Milliseconds()
 	r.log.write(event)
-	tunneledAt := time.Now()
+	tunneledAt := r.now()
 	done := make(chan int64, 1)
 	go func() {
-		done <- copyHalf(upstream, buffered.Reader, client)
+		done <- copyHalf(upstream, activityReader{reader: buffered.Reader, activity: activity}, client)
 	}()
 	fromPeer := copyHalf(client, upstream, upstream)
 	toPeer := <-done
@@ -327,8 +409,9 @@ func logDestination(host, port string) string {
 func copyHalf(destination net.Conn, source io.Reader, sourceConn net.Conn) int64 {
 	count, err := io.Copy(destination, source)
 	if halfCloser, ok := destination.(interface{ CloseWrite() error }); ok && err == nil {
-		_ = halfCloser.CloseWrite()
-		return count
+		if closeErr := halfCloser.CloseWrite(); closeErr == nil {
+			return count
+		}
 	}
 	_ = destination.Close()
 	_ = sourceConn.Close()
@@ -396,6 +479,8 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
+	r.dnsMu.Lock()
+	defer r.dnsMu.Unlock()
 	r.mu.Lock()
 	fresh := r.generation == generation
 	if fresh && (answer.Rcode == dns.RcodeSuccess || answer.Rcode == dns.RcodeNameError) && name == r.probeDNS {
