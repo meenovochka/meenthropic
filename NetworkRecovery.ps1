@@ -68,8 +68,8 @@ function New-RecoveryTaskArguments($State) {
         throw 'Некорректное имя сеанса восстановления.'
     }
     foreach ($pair in @(@('LauncherPid', $State.LauncherPid), @('EnginePid', $State.EnginePid))) {
-        $number = 0L
-        if (-not [long]::TryParse([string]$pair[1], [ref]$number) -or $number -le 0 -or $number -gt 4194304) {
+        $number = 0
+        if (-not [int]::TryParse([string]$pair[1], [System.Globalization.NumberStyles]::None, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$number) -or $number -le 0) {
             throw 'Некорректные идентификаторы процессов сеанса восстановления.'
         }
     }

@@ -9,6 +9,9 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 if (@(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count -or (Test-ClaudeRunning)) {
     throw 'The Windows integration test needs an idle Claude and meenthropic session.'
 }
+if (Get-ScheduledTask -TaskName $recoveryTask -TaskPath '\' -ErrorAction SilentlyContinue) {
+    throw 'The meenthropic recovery task name is occupied; the test leaves the existing task untouched.'
+}
 
 $id = [guid]::NewGuid().ToString('N')
 $temp = Join-Path ([IO.Path]::GetTempPath()) "meenthropic-integration-$id"
@@ -31,6 +34,7 @@ $ownedFirewall = 'meenthropic-native-v1-it-' + $id
 $foreignFirewall = $itPrefix + 'foreign'
 $foreignMarker = $itPrefix + 'another-dns'
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
+$nrptNames = [Collections.Generic.List[string]]::new()
 $job = $null
 
 function Wait-Until([scriptblock]$Condition) {
@@ -43,7 +47,7 @@ function Wait-Until([scriptblock]$Condition) {
 }
 function New-OwnedFixtureRules {
     New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
-    Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
+    $nrptNames.Add((Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker).Name)
 }
 function Test-TaskRemoved { return -not (Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue) }
 function Assert-Restored {
@@ -135,7 +139,8 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     Assert-Restored
     if ($startupClient.HasExited) { throw 'Recovery stopped a client that started after the previous session ended.' }
 } finally {
-    if (Get-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue) {
+    $remaining = Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue
+    if ($remaining -and $remaining.Description -ceq $state.Description) {
         Stop-ScheduledTask -TaskName $state.Task -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $state.Task -Confirm:$false
     }
@@ -148,7 +153,9 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($rule) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     }
-    foreach ($rule in @(Get-OwnedDns)) { Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false }
+    foreach ($nrptName in $nrptNames) {
+        Remove-DnsClientNrptRule -Name $nrptName -Force -Confirm:$false -ErrorAction SilentlyContinue
+    }
     foreach ($rule in @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $foreignMarker })) {
         Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false
     }
