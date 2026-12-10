@@ -22,8 +22,13 @@ type selection struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	conns    map[net.Conn]struct{}
-	tunnels  map[*tunnelActivity]net.Conn
+	tunnels  map[*tunnelActivity]tunnelPair
 	sessions int
+}
+
+type tunnelPair struct {
+	upstream net.Conn
+	client   net.Conn
 }
 
 // outbound dials only over the selected transport. There is no host-network fallback.
@@ -37,7 +42,6 @@ type runtime struct {
 	route         string
 	resolvers     []netip.Addr
 	mu            sync.Mutex
-	dnsMu         sync.Mutex
 	active        *selection
 	probeDNS      string
 	probeSeen     bool
@@ -47,6 +51,7 @@ type runtime struct {
 	accepted      uint64
 	verified      time.Time
 	verifiedProbe string
+	dnsWatch      chan struct{}
 	dnsActive     int
 	maxSessions   int
 	maxDNS        int
@@ -66,8 +71,6 @@ func (r *runtime) now() time.Time {
 }
 
 func (r *runtime) invalidateTransport() {
-	r.dnsMu.Lock()
-	defer r.dnsMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.probeDNS, r.verifiedProbe = "", ""
@@ -77,13 +80,17 @@ func (r *runtime) invalidateTransport() {
 	// Every route change bumps the generation so DNS answers and HTTPS proofs
 	// captured before the change cannot be presented as current afterwards.
 	r.generation++
+	if r.dnsWatch != nil {
+		close(r.dnsWatch)
+		r.dnsWatch = make(chan struct{})
+	}
 	r.disableLocked()
 }
 
 func (r *runtime) enableLocked() {
 	if r.active == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		r.active = &selection{ctx: ctx, cancel: cancel, conns: make(map[net.Conn]struct{}), tunnels: make(map[*tunnelActivity]net.Conn)}
+		r.active = &selection{ctx: ctx, cancel: cancel, conns: make(map[net.Conn]struct{}), tunnels: make(map[*tunnelActivity]tunnelPair)}
 	}
 }
 
@@ -141,9 +148,10 @@ func (r *runtime) expireIdle(now time.Time) {
 	if r.active == nil {
 		return
 	}
-	for activity, c := range r.active.tunnels {
+	for activity, pair := range r.active.tunnels {
 		if now.Sub(time.Unix(0, activity.last.Load())) >= budget {
-			_ = c.Close()
+			_ = pair.upstream.Close()
+			_ = pair.client.Close()
 		}
 	}
 }
@@ -281,7 +289,7 @@ func (r *runtime) trackTunnel(s *selection, upstream, client net.Conn, activity 
 	}
 	s.conns[upstream] = struct{}{}
 	s.conns[client] = struct{}{}
-	s.tunnels[activity] = upstream
+	s.tunnels[activity] = tunnelPair{upstream: upstream, client: client}
 	return true
 }
 
@@ -472,15 +480,17 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 	}
 	defer r.endDNS()
 	r.mu.Lock()
-	generation := r.generation
+	generation, watch := r.generation, r.dnsWatch
+	if watch == nil {
+		watch = make(chan struct{})
+		r.dnsWatch = watch
+	}
 	r.mu.Unlock()
 	answer, err := r.exchange(req)
 	if err != nil {
 		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
-	r.dnsMu.Lock()
-	defer r.dnsMu.Unlock()
 	r.mu.Lock()
 	fresh := r.generation == generation
 	if fresh && (answer.Rcode == dns.RcodeSuccess || answer.Rcode == dns.RcodeNameError) && name == r.probeDNS {
@@ -493,6 +503,10 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
+	r.writeAnswer(w, req, answer, watch)
+}
+
+func (r *runtime) writeAnswer(w dns.ResponseWriter, req *dns.Msg, answer *dns.Msg, watch chan struct{}) {
 	if w.LocalAddr().Network() == "udp" {
 		size := dns.MinMsgSize
 		if opt := req.IsEdns0(); opt != nil && int(opt.UDPSize()) > size {
@@ -500,7 +514,16 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 		}
 		answer.Truncate(size)
 	}
-	_ = w.WriteMsg(answer)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = w.WriteMsg(answer)
+	}()
+	select {
+	case <-done:
+	case <-watch:
+		_ = w.Close()
+	}
 }
 
 func (r *runtime) beginDNS() bool {

@@ -371,6 +371,94 @@ func TestStaleDNSAnswerAfterGenerationChange(t *testing.T) {
 	}
 }
 
+type stuckDNSWriter struct {
+	dns.ResponseWriter
+	entered chan struct{}
+	closed  chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *stuckDNSWriter) LocalAddr() net.Addr { return &net.TCPAddr{} }
+
+func (s *stuckDNSWriter) WriteMsg(*dns.Msg) error {
+	close(s.entered)
+	select {
+	case <-s.closed:
+		return errors.New("write aborted")
+	case <-s.release:
+		return errors.New("write released")
+	}
+}
+
+func (s *stuckDNSWriter) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return nil
+}
+
+func TestTransportChangeIgnoresStuckDNSWrite(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	stub := &stuckDNSWriter{entered: make(chan struct{}), closed: make(chan struct{}), release: make(chan struct{})}
+	t.Cleanup(func() { stub.once.Do(func() { close(stub.release) }) })
+	r := runtime{log: log, resolvers: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, stack: testStack{connect: func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == "1.1.1.1:53" {
+			return nxdomainStack{}.DialContext(ctx, network, address)
+		}
+		upstream, remote := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, remote)
+			_ = remote.Close()
+		}()
+		return upstream, nil
+	}}}
+	r.enableLocked()
+	proxy1, client1 := net.Pipe()
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		r.proxy(pipeWriter{httptest.NewRecorder(), proxy1}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	if line, _ := bufio.NewReader(client1).ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the active session was not established: %q", line)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		r.serveDNS(stub, new(dns.Msg).SetQuestion("example.com.", dns.TypeA))
+	}()
+	<-stub.entered
+	invalidated := make(chan struct{})
+	go func() {
+		r.invalidateTransport()
+		close(invalidated)
+	}()
+	select {
+	case <-invalidated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the transport change waited for the stuck DNS write")
+	}
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the active CONNECT survived the transport change")
+	}
+	refused := httptest.NewRecorder()
+	r.proxy(refused, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	if refused.Code != http.StatusServiceUnavailable {
+		t.Fatalf("the rejected CONNECT after the transport change returned %d", refused.Code)
+	}
+	select {
+	case <-served:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the stuck DNS write was never aborted")
+	}
+}
+
 type staticStatus int
 
 func (s staticStatus) RoundTrip(*http.Request) (*http.Response, error) {
@@ -998,6 +1086,107 @@ func TestGenerationChangeInvalidatesPendingConnect(t *testing.T) {
 	events := readConnectionEvents(t, logPath)
 	if len(events) == 0 || events[len(events)-1].Result != "locked" {
 		t.Fatalf("the journal is missing the locked CONNECT: %+v", events)
+	}
+}
+
+type eofOnCloseConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *eofOnCloseConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, io.EOF
+}
+
+func (c *eofOnCloseConn) Write(p []byte) (int, error) {
+	select {
+	case <-c.closed:
+		return 0, io.ErrClosedPipe
+	default:
+		return len(p), nil
+	}
+}
+
+func (c *eofOnCloseConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *eofOnCloseConn) CloseWrite() error { return nil }
+
+func (c *eofOnCloseConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *eofOnCloseConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *eofOnCloseConn) SetDeadline(time.Time) error      { return nil }
+func (c *eofOnCloseConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *eofOnCloseConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestIdleBudgetFreesSlotWhileClientStaysOpen(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "connections.jsonl")
+	log, err := openConnectionLog(logPath, connectionLogLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.close()
+	var mu sync.Mutex
+	upstreams := make([]*eofOnCloseConn, 0, 2)
+	dials := 0
+	stack := testStack{connect: func(context.Context, string, string) (net.Conn, error) {
+		upstream := &eofOnCloseConn{closed: make(chan struct{})}
+		mu.Lock()
+		dials++
+		upstreams = append(upstreams, upstream)
+		mu.Unlock()
+		return upstream, nil
+	}}
+	r := runtime{log: log, maxSessions: 1, idle: time.Minute, stack: stack}
+	r.enableLocked()
+	proxy1, client1 := net.Pipe()
+	tracked := &closeTracker{Conn: proxy1}
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		r.proxy(pipeWriter{httptest.NewRecorder(), tracked}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	reader := bufio.NewReader(client1)
+	if line, _ := reader.ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the first session was not established: %q", line)
+	}
+	if line, _ := reader.ReadString('\n'); line != "\r\n" {
+		t.Fatalf("unexpected proxy header %q", line)
+	}
+	r.expireIdle(time.Now().Add(2 * time.Minute))
+	select {
+	case <-done1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the idle session did not finish while the client kept its connection open")
+	}
+	proxy2, client2 := net.Pipe()
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		r.proxy(pipeWriter{httptest.NewRecorder(), proxy2}, httptest.NewRequest(http.MethodConnect, "claude.ai:443", nil))
+	}()
+	if line, _ := bufio.NewReader(client2).ReadString('\n'); !strings.Contains(line, " 200 ") {
+		t.Fatalf("the slot freed by the idle budget did not admit a new tunnel: %q", line)
+	}
+	mu.Lock()
+	n := dials
+	mu.Unlock()
+	if n != 2 {
+		t.Fatalf("expected exactly two tunneled dials, got %d", n)
+	}
+	_ = client1.Close()
+	_ = client2.Close()
+	mu.Lock()
+	for _, upstream := range upstreams {
+		_ = upstream.Close()
+	}
+	mu.Unlock()
+	select {
+	case <-done2:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the second session did not finish after the tunnel closed")
 	}
 }
 
