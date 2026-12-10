@@ -18,6 +18,7 @@ using Meenthropic;
 
 internal static class Setup {
     private const string InstallationList = ".installed-files";
+    private const string InstanceMarker = "instance.id";
     private static readonly SecurityIdentifier Admin = new SecurityIdentifier(InstalledGuard.Administrators);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -39,11 +40,11 @@ internal static class Setup {
             }
             if (protection == null) {
                 MessageBox(IntPtr.Zero, "Установка завершена. Откройте meenthropic из меню «Пуск».", "meenthropic", 0x40);
-            } else {
-                MessageBox(IntPtr.Zero, "Установка завершена, но постоянная защита не применена.\n\n" + protection +
-                    "\n\nОткройте meenthropic и подготовьте подключение либо повторите установку.", "meenthropic", 0x10);
+                return 0;
             }
-            return 0;
+            MessageBox(IntPtr.Zero, "Установка завершена, но постоянная защита не применена.\n\n" + protection +
+                "\n\nЧтобы повторить установку, запустите этот Setup.exe ещё раз.", "meenthropic", 0x10);
+            return 2;
         } catch (Exception error) {
             MessageBox(IntPtr.Zero, "Не удалось установить meenthropic.\n\n" + error.Message, "meenthropic", 0x10);
             return 1;
@@ -82,6 +83,7 @@ internal static class Setup {
                 Directory.Move(stage, install);
                 activated = true;
                 InstalledGuard.Verify();
+                File.WriteAllText(Path.Combine(install, InstanceMarker), Guid.NewGuid().ToString("N"));
                 WriteShortcut(install, programs);
             } catch {
                 if (activated) Directory.Move(install, stage);
@@ -205,7 +207,7 @@ internal static class Setup {
     private static void VerifyPreviousInstallation(string directory) {
         InstalledGuard.VerifyDirectory(directory);
         string list = Path.Combine(directory, InstallationList);
-        var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "meenthropic-guard.exe" };
+        var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "meenthropic-guard.exe", InstanceMarker };
         if (File.Exists(list)) {
             InstalledGuard.VerifyFile(list);
             owned.Add(InstallationList);

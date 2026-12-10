@@ -146,13 +146,22 @@ function Sync-ExpectedRules([object[]]$Expected) {
     foreach ($spec in $Expected) {
         $stale = @($existing | Where-Object Name -eq $spec.Key)
         if ($stale.Count -eq 1 -and (Test-ExpectedRule $stale[0] $spec)) { continue }
-        foreach ($rule in $stale) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
         $parameters = @{
-            Name = $spec.Key; DisplayName = $spec.Key; Group = $group; PolicyStore = 'PersistentStore'
+            DisplayName = $spec.Key; Group = $group; PolicyStore = 'PersistentStore'
             Direction = $spec.Direction; Action = 'Block'; Profile = 'Any'; RemoteAddress = $spec.Ranges
         }
         $parameters[$spec.Kind] = $spec.Value
-        New-NetFirewallRule @parameters | Out-Null
+        if (-not $stale.Count) {
+            New-NetFirewallRule @parameters -Name $spec.Key | Out-Null
+            continue
+        }
+        $temporary = $spec.Key + '-replace-' + [guid]::NewGuid().ToString('N')
+        New-NetFirewallRule @parameters -Name $temporary | Out-Null
+        if (@(Get-OwnedFirewall PersistentStore | Where-Object Name -eq $temporary).Count -ne 1) {
+            throw 'Windows не подтвердила новое правило блокировки Claude. Действующая блокировка сохранена.'
+        }
+        foreach ($rule in $stale) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
+        Set-NetFirewallRule -Name $temporary -NewName $spec.Key
     }
     $installed = @(Get-OwnedFirewall PersistentStore)
     if ($installed.Count -ne $Expected.Count) { throw 'Windows не подтвердила правила блокировки Claude.' }

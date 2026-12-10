@@ -50,9 +50,14 @@ function Get-ExpectedRules($Package) {
     }
 }
 
-function Assert-Profiles {
+function Test-ProfilesEnabled {
     $profiles = @(Get-NetFirewallProfile -PolicyStore ActiveStore)
-    if ($profiles.Count -ne 3 -or @($profiles | Where-Object { $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False' }).Count -gt 0) {
+    return ($profiles.Count -eq 3 -and
+        @($profiles | Where-Object { $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False' }).Count -eq 0)
+}
+
+function Assert-Profiles {
+    if (-not (Test-ProfilesEnabled)) {
         throw 'Для защиты требуется активный брандмауэр Windows, который применяет локальные правила во всех профилях.'
     }
 }
@@ -64,6 +69,25 @@ function Get-StandaloneExpectedRules {
         [pscustomobject]@{ Key = $prefix + 'package-Inbound'; Direction = 'Inbound'; Kind = 'Package'; Value = $value; Ranges = $protectedRanges },
         [pscustomobject]@{ Key = $prefix + 'package-Outbound'; Direction = 'Outbound'; Kind = 'Package'; Value = $value; Ranges = $protectedRanges }
     )
+}
+
+function Get-PersistentExpectedRules {
+    $package = $null
+    try { $package = Get-ClaudePackage } catch { }
+    if ($package) { return @(Get-ExpectedRules $package | Where-Object { $_.Kind -ne 'Service' }) }
+    return @(Get-StandaloneExpectedRules)
+}
+
+function Test-PersistentProtection {
+    try {
+        if (-not (Test-ProfilesEnabled)) { return $false }
+        $rules = @(Get-OwnedFirewall ActiveStore)
+        foreach ($spec in @(Get-PersistentExpectedRules)) {
+            $rule = @($rules | Where-Object Name -eq $spec.Key)
+            if ($rule.Count -ne 1 -or -not (Test-ExpectedRule $rule[0] $spec)) { return $false }
+        }
+        return $true
+    } catch { return $false }
 }
 
 function Test-Guard($Package) {
@@ -83,10 +107,9 @@ function Test-Guard($Package) {
 }
 
 function Get-GuardSnapshot {
-    $persistent = @(Get-PersistentFirewall PersistentStore)
     $session = @(Get-SessionFirewall PersistentStore)
     $dns = @(Get-OwnedDns)
-    $locked = $persistent.Count -gt 0
+    $locked = Test-PersistentProtection
     if ($session.Count -eq 0 -and $dns.Count -eq 0) {
         return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = ''; Locked = $locked }
     }
@@ -163,19 +186,29 @@ function Invoke-OwnedUninstall {
         }
     }
     Restore-OwnedNetworkPolicy
-    try { Remove-NetworkRecoveryTask } catch { Write-Verbose $_.Exception.Message }
+    Remove-NetworkRecoveryTask
     Assert-GuardClientsStopped @(Get-OwnedFirewall PersistentStore)
     Remove-OwnedProtection
     $install = Split-Path -Parent ([Meenthropic.InstalledGuard]::Path)
+    $marker = Join-Path $install 'instance.id'
+    if (Test-Path -LiteralPath $marker -PathType Leaf) {
+        $instanceId = (Get-Content -LiteralPath $marker -Raw).Trim()
+    } else {
+        $instanceId = [guid]::NewGuid().ToString('N')
+        [IO.File]::WriteAllText($marker, $instanceId)
+    }
     Remove-OwnedShortcut $install
-    Remove-OwnedUninstallEntry ([Meenthropic.InstalledGuard]::Path)
     foreach ($item in @(Get-ChildItem -LiteralPath $install -Force)) {
-        if ($item.Name -eq 'meenthropic-guard.exe') { continue }
+        if ($item.Name -eq 'meenthropic-guard.exe' -or $item.Name -eq 'instance.id') { continue }
         Remove-Item -LiteralPath $item.FullName -Recurse -Force
     }
-    $command = '$path = ''' + $install + '''; for ($i = 0; $i -lt 90; $i++) { if (-not (Test-Path -LiteralPath $path)) { break }; Start-Sleep -Seconds 2; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }'
+    Remove-OwnedUninstallEntry ([Meenthropic.InstalledGuard]::Path)
     Start-Process -FilePath (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') `
-        -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $command)
+        -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', (New-DeferredCleanup $install $instanceId))
+}
+
+function New-DeferredCleanup([string]$Install, [string]$InstanceId) {
+    return '$path = ''' + $Install + '''; $id = ''' + $InstanceId + '''; $marker = Join-Path $path ''instance.id''; for ($i = 0; $i -lt 90; $i++) { if (-not (Test-Path -LiteralPath $path)) { break }; if (-not (Test-Path -LiteralPath $marker)) { break }; if ((Get-Content -LiteralPath $marker -Raw -ErrorAction SilentlyContinue).Trim() -ne $id) { break }; Start-Sleep -Seconds 2; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }'
 }
 
 function Invoke-Guard {
@@ -217,6 +250,9 @@ function Invoke-Guard {
                 Sync-ExpectedRules @(Get-ExpectedRules $package | Where-Object { $_.Kind -ne 'Service' })
             } else {
                 Sync-ExpectedRules @(Get-StandaloneExpectedRules)
+            }
+            if (-not (Test-PersistentProtection)) {
+                throw 'Windows не подтвердила постоянную защиту Claude. Запустите Setup.exe ещё раз, чтобы повторить установку.'
             }
             return [pscustomobject]@{
                 Armed = $false; HasRules = $false

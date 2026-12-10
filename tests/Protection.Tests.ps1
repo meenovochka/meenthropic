@@ -8,7 +8,8 @@ $parseErrors = $null
 $guardScript = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $appRoot 'Guard.ps1'), [ref]$parseTokens, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
-foreach ($name in 'Get-GuardSpec', 'Get-ExpectedRules', 'Get-StandaloneExpectedRules', 'Get-GuardSnapshot') {
+foreach ($name in 'Get-GuardSpec', 'Get-ExpectedRules', 'Get-StandaloneExpectedRules', 'Get-GuardSnapshot',
+                  'Test-ProfilesEnabled', 'Get-PersistentExpectedRules', 'Test-PersistentProtection', 'New-DeferredCleanup') {
     $definition = $guardScript.Find({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
@@ -20,6 +21,8 @@ $script:store = @()
 $script:nrpt = @()
 $script:flushes = 0
 $script:sabotage = $false
+$script:failPattern = $null
+$script:firewallEnabled = $true
 function Get-ClaudePackage { throw 'Package discovery is mocked for the design test.' }
 function Test-Guard($Package) { return $false }
 function Get-ClaudeBundledCodePaths($Package) { return @() }
@@ -33,9 +36,21 @@ function Get-NetFirewallApplicationFilter([Parameter(ValueFromPipeline)]$Rule) {
 function Get-NetFirewallServiceFilter([Parameter(ValueFromPipeline)]$Rule) {
     process { [pscustomobject]@{ Service = $Rule.Service } }
 }
+function Get-NetFirewallProfile([string]$PolicyStore) {
+    if (-not $script:firewallEnabled) { return @() }
+    @(
+        [pscustomobject]@{ Enabled = 'True'; AllowLocalFirewallRules = 'True' },
+        [pscustomobject]@{ Enabled = 'True'; AllowLocalFirewallRules = 'True' },
+        [pscustomobject]@{ Enabled = 'True'; AllowLocalFirewallRules = 'True' }
+    )
+}
+function Set-NetFirewallRule([string]$Name, [string]$NewName) {
+    $script:store = @($script:store | ForEach-Object { if ($_.Name -eq $Name) { $_.Name = $NewName }; $_ })
+}
 function New-NetFirewallRule {
     param([string]$Name, [string]$DisplayName, [string]$Group, [string]$PolicyStore, [string]$Direction,
           [string]$Action, [string]$Profile, $RemoteAddress, $Package, $Program, $Service)
+    if ($script:failPattern -and $Name -like $script:failPattern) { throw 'Mocked Windows failure while creating the rule.' }
     if ($script:sabotage) { $Action = 'Allow' }
     $script:store += [pscustomobject]@{
         Name = $Name; DisplayName = $DisplayName; Group = $Group; Enabled = 'True'; Action = $Action
@@ -136,6 +151,32 @@ try {
 
     $script:store = @(
         (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $old)
+    )
+    $script:failPattern = '*-replace-*'
+    $failed = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $failed = $true }
+    $script:failPattern = $null
+    if (-not $failed) { throw 'Synchronization accepted a replacement that Windows did not create.' }
+    $stale = @($script:store | Where-Object Name -eq ($prefix + 'package-Outbound'))
+    if ($stale.Count -ne 1 -or $stale[0].Action -ne 'Block' -or
+        @(Compare-Object @($stale[0].RemoteAddress) $old).Count -gt 0) {
+        throw 'A failed replacement removed or weakened the working outbound block.'
+    }
+    if (@($script:store | Where-Object Name -like '*-replace-*').Count -gt 0) {
+        throw 'A failed replacement left a temporary rule behind.'
+    }
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $retried = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $retried[$rule.Name] = $rule }
+    if ($retried.Count -ne 7 -or @($retried.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        @(Compare-Object @($retried[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0) {
+        throw 'The retried synchronization did not converge to the full confirmed rule set.'
+    }
+    'A failed rule replacement kept the working block until the replacement was confirmed, and a retry converged.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
         (New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges),
         (New-FixtureRule 'foreign-rule' 'foreign' 'Outbound' $null $null $null $old)
     )
@@ -161,12 +202,24 @@ try {
 
     $script:nrpt = @()
     $script:flushes = 0
-    $script:store = @(New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $protectedRanges)
+    $fullProtection = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $protectedRanges)
+    )
+    $script:store = $fullProtection
     $snapshot = Get-GuardSnapshot
     if ($snapshot.Armed -or $snapshot.HasRules -or -not $snapshot.Locked) {
-        throw 'A persistent-only installation was not reported as locked protection.'
+        throw 'A complete persistent protection was not reported as locked.'
     }
-    $script:store += New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges
+    $script:store = @($fullProtection | Where-Object Name -ne ($prefix + 'package-Outbound'))
+    $snapshot = Get-GuardSnapshot
+    if ($snapshot.Locked) { throw 'An inbound-only rule set was reported as locked protection.' }
+    $script:firewallEnabled = $false
+    $script:store = $fullProtection
+    $snapshot = Get-GuardSnapshot
+    if ($snapshot.Locked) { throw 'Locked protection was reported while the firewall was disabled.' }
+    $script:firewallEnabled = $true
+    $script:store = @($fullProtection + (New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges))
     $snapshot = Get-GuardSnapshot
     if (-not $snapshot.HasRules -or -not $snapshot.Locked -or $snapshot.Armed) {
         throw 'The snapshot did not separate the session state from the persistent protection.'
@@ -174,7 +227,19 @@ try {
     $script:store = @()
     $snapshot = Get-GuardSnapshot
     if ($snapshot.HasRules -or $snapshot.Locked) { throw 'An idle machine was reported as protected.' }
-    'The snapshot separates persistent protection from the session state.'
+    'The snapshot confirms Locked only on a firewall with the full outbound block set.'
+
+    $deferDir = Join-Path $env:TEMP ('meenthropic-deferred-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($deferDir)
+    $reinstalledId = [guid]::NewGuid().ToString('N')
+    $ownInstanceId = [guid]::NewGuid().ToString('N')
+    [IO.File]::WriteAllText((Join-Path $deferDir 'instance.id'), $ownInstanceId)
+    [IO.File]::WriteAllText((Join-Path $deferDir 'meenthropic-guard.exe'), 'fixture')
+    & powershell.exe -NoProfile -Command (New-DeferredCleanup $deferDir $reinstalledId) | Out-Null
+    if (-not (Test-Path -LiteralPath $deferDir)) { throw 'Deferred cleanup deleted a directory belonging to a newer installation.' }
+    & powershell.exe -NoProfile -Command (New-DeferredCleanup $deferDir $ownInstanceId) | Out-Null
+    if (Test-Path -LiteralPath $deferDir) { throw 'Deferred cleanup did not remove its own installation directory.' }
+    'Deferred cleanup touched only the instance it belonged to.'
 
     $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\meenthropic'
     $entryExisted = Test-Path -LiteralPath $key
