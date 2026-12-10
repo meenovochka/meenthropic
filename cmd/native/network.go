@@ -19,9 +19,10 @@ import (
 )
 
 type selection struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	conns  map[net.Conn]struct{}
+	ctx      context.Context
+	cancel   context.CancelFunc
+	conns    map[net.Conn]struct{}
+	sessions int
 }
 
 // outbound dials only over the selected transport. There is no host-network fallback.
@@ -38,9 +39,17 @@ type runtime struct {
 	active        *selection
 	probeDNS      string
 	probeSeen     bool
+	probeIssued   time.Time
+	probeUsed     bool
+	generation    uint64
 	accepted      uint64
 	verified      time.Time
 	verifiedProbe string
+	dnsActive     int
+	maxSessions   int
+	maxDNS        int
+	idle          time.Duration
+	probeClient   *http.Client
 	log           *connectionLog
 	nextConn      atomic.Uint64
 }
@@ -50,7 +59,11 @@ func (r *runtime) invalidateTransport() {
 	defer r.mu.Unlock()
 	r.probeDNS, r.verifiedProbe = "", ""
 	r.probeSeen = false
+	r.probeIssued, r.probeUsed = time.Time{}, false
 	r.verified = time.Time{}
+	// Every route change bumps the generation so DNS answers and HTTPS proofs
+	// captured before the change cannot be presented as current afterwards.
+	r.generation++
 	r.disableLocked()
 }
 
@@ -77,7 +90,18 @@ func (r *runtime) disableLocked() {
 	}
 }
 
-const proofLifetime = 70 * time.Second
+const (
+	proofLifetime = 70 * time.Second
+	// probeChallengeLifetime bounds how long an issued DNS challenge may stay
+	// unverified before it is treated as stale and the session is rejected.
+	probeChallengeLifetime = 60 * time.Second
+	// maxTunnelSessions bounds concurrent hijacked CONNECT sessions.
+	maxTunnelSessions = 32
+	// tunnelIdleBudget closes a tunnel that carried no traffic for this long.
+	tunnelIdleBudget = 10 * time.Minute
+	// maxConcurrentDNS bounds simultaneous tunneled DNS exchanges.
+	maxConcurrentDNS = 32
+)
 
 func (r *runtime) expireProof(now time.Time) {
 	r.mu.Lock()
@@ -87,6 +111,53 @@ func (r *runtime) expireProof(now time.Time) {
 	}
 }
 
+func (r *runtime) idleBudget() time.Duration {
+	if r.idle > 0 {
+		return r.idle
+	}
+	return tunnelIdleBudget
+}
+
+// expireIdle closes tunnels that carried no traffic for the whole idle budget.
+// Closing unblocks copyHalf, whose deferred cleanup releases the tracked
+// connections and the reserved session slot.
+func (r *runtime) expireIdle(now time.Time) {
+	budget := r.idleBudget()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active == nil {
+		return
+	}
+	for c := range r.active.conns {
+		if tracked, ok := c.(*idleConn); ok && now.Sub(time.Unix(0, tracked.lastActivity.Load())) >= budget {
+			_ = c.Close()
+		}
+	}
+}
+
+// idleConn records traffic timestamps so expireIdle can close abandoned
+// tunnels without disturbing sessions that are still carrying data.
+type idleConn struct {
+	net.Conn
+	lastActivity atomic.Int64
+}
+
+func newIdleConn(c net.Conn) *idleConn {
+	conn := &idleConn{Conn: c}
+	conn.lastActivity.Store(time.Now().UnixNano())
+	return conn
+}
+
+func (c *idleConn) Read(p []byte) (int, error) {
+	c.lastActivity.Store(time.Now().UnixNano())
+	return c.Conn.Read(p)
+}
+
+func (c *idleConn) Write(p []byte) (int, error) {
+	c.lastActivity.Store(time.Now().UnixNano())
+	return c.Conn.Write(p)
+}
+
 func (r *runtime) rejectProbe(challenge string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -94,14 +165,37 @@ func (r *runtime) rejectProbe(challenge string) {
 		r.verified = time.Time{}
 		r.verifiedProbe = ""
 		r.probeSeen = false
+		r.probeIssued, r.probeUsed = time.Time{}, false
 		r.disableLocked()
 	}
 }
 
-func (r *runtime) current() *selection {
+// reserveSession claims one tunnel slot for the active selection. The second
+// result reports whether the network is locked rather than saturated.
+func (r *runtime) reserveSession() (*selection, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.active
+	s := r.active
+	if s == nil {
+		return nil, true
+	}
+	limit := r.maxSessions
+	if limit <= 0 {
+		limit = maxTunnelSessions
+	}
+	if s.sessions >= limit {
+		return nil, false
+	}
+	s.sessions++
+	return s, false
+}
+
+func (r *runtime) releaseSession(s *selection) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if s.sessions > 0 {
+		s.sessions--
+	}
 }
 
 func (r *runtime) track(s *selection, c net.Conn) bool {
@@ -142,11 +236,16 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	event.Target = logDestination(host, port)
-	s := r.current()
+	s, locked := r.reserveSession()
 	if s == nil {
-		reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
+		if locked {
+			reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
+		} else {
+			reject(http.StatusTooManyRequests, "capacity", "tunnel session limit reached")
+		}
 		return
 	}
+	defer r.releaseSession(s)
 	ctx, cancel := context.WithTimeout(s.ctx, 12*time.Second)
 	upstream, err := r.stack.DialContext(ctx, "tcp", target)
 	timedOut := errors.Is(ctx.Err(), context.DeadlineExceeded)
@@ -161,6 +260,7 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		}
 		return
 	}
+	upstream = newIdleConn(upstream)
 	defer upstream.Close()
 	if !r.track(s, upstream) {
 		reject(http.StatusServiceUnavailable, "locked", "Claude network is locked")
@@ -178,6 +278,7 @@ func (r *runtime) proxy(w http.ResponseWriter, req *http.Request) {
 		r.log.write(event)
 		return
 	}
+	client = newIdleConn(client)
 	defer client.Close()
 	if !r.track(s, client) {
 		event.Result = "locked"
@@ -282,17 +383,30 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 		return
 	}
 	name := strings.ToLower(req.Question[0].Name)
+	if !r.beginDNS() {
+		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
+		return
+	}
+	defer r.endDNS()
+	r.mu.Lock()
+	generation := r.generation
+	r.mu.Unlock()
 	answer, err := r.exchange(req)
 	if err != nil {
 		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
 		return
 	}
-	if answer.Rcode == dns.RcodeSuccess || answer.Rcode == dns.RcodeNameError {
-		r.mu.Lock()
-		if name == r.probeDNS {
-			r.probeSeen = true
-		}
-		r.mu.Unlock()
+	r.mu.Lock()
+	fresh := r.generation == generation
+	if fresh && (answer.Rcode == dns.RcodeSuccess || answer.Rcode == dns.RcodeNameError) && name == r.probeDNS {
+		r.probeSeen = true
+	}
+	r.mu.Unlock()
+	if !fresh {
+		// The route generation changed while the query was in flight, so the
+		// answer arrived over a transport that is no longer selected.
+		_ = w.WriteMsg(failed.SetRcode(req, dns.RcodeServerFailure))
+		return
 	}
 	if w.LocalAddr().Network() == "udp" {
 		size := dns.MinMsgSize
@@ -304,21 +418,52 @@ func (r *runtime) serveDNS(w dns.ResponseWriter, req *dns.Msg) {
 	_ = w.WriteMsg(answer)
 }
 
-func (r *runtime) checkHTTPS(ctx context.Context) (int, error) {
-	transport := &http.Transport{
-		DialContext: r.stack.DialContext, ForceAttemptHTTP2: true,
-		TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 6 * time.Second,
+func (r *runtime) beginDNS() bool {
+	limit := r.maxDNS
+	if limit <= 0 {
+		limit = maxConcurrentDNS
 	}
-	defer transport.CloseIdleConnections()
-	client := http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dnsActive >= limit {
+		return false
 	}
-	endpoint := "https://claude.ai/"
+	r.dnsActive++
+	return true
+}
+
+func (r *runtime) endDNS() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dnsActive > 0 {
+		r.dnsActive--
+	}
+}
+
+// probeEndpoint is the HTTPS destination used to prove that the tunnel carries
+// real traffic. A successful response proves reachability of this endpoint
+// only; it is never presented as the availability of the Claude service itself.
+func (r *runtime) probeEndpoint() string {
 	if r.tailscale != nil {
-		endpoint = "https://example.com/"
+		return "https://example.com/"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+	return "https://claude.ai/"
+}
+
+func (r *runtime) checkHTTPS(ctx context.Context) (int, error) {
+	client := r.probeClient
+	if client == nil {
+		transport := &http.Transport{
+			DialContext: r.stack.DialContext, ForceAttemptHTTP2: true,
+			TLSHandshakeTimeout: 5 * time.Second, ResponseHeaderTimeout: 6 * time.Second,
+		}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{
+			Transport:     transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, r.probeEndpoint(), nil)
 	if err != nil {
 		return 0, err
 	}

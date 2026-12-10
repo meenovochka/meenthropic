@@ -61,17 +61,27 @@ func (r *runtime) control(key string) http.Handler {
 			r.mu.Lock()
 			r.probeDNS = hex.EncodeToString(nonce) + ".example.com."
 			r.probeSeen = false
+			r.probeIssued = time.Now()
+			r.probeUsed = false
 			state := controlState{Unlocked: r.active != nil, Probe: r.probeDNS}
 			r.mu.Unlock()
 			jsonResponse(w, state)
 			return
 		case "POST /verify":
 			r.mu.Lock()
-			challenge, seen := r.probeDNS, r.probeSeen
+			challenge, seen, used, issued, generation := r.probeDNS, r.probeSeen, r.probeUsed, r.probeIssued, r.generation
 			r.mu.Unlock()
-			if !seen {
-				r.rejectProbe(challenge)
-				r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: "dns_not_observed"})
+			result := "dns_not_observed"
+			if used {
+				result = "probe_replayed"
+			} else if !issued.IsZero() && time.Since(issued) >= probeChallengeLifetime {
+				result = "probe_expired"
+			}
+			if !seen || used || result != "dns_not_observed" {
+				if challenge != "" {
+					r.rejectProbe(challenge)
+				}
+				r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: result})
 				http.Error(w, "Windows DNS path has not been observed", http.StatusConflict)
 				return
 			}
@@ -80,15 +90,16 @@ func (r *runtime) control(key string) http.Handler {
 			status, err := r.checkHTTPS(ctx)
 			if err != nil {
 				r.rejectProbe(challenge)
-				r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: "https_unavailable"})
+				r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: "https_unavailable", Target: r.probeEndpoint()})
 				http.Error(w, err.Error(), http.StatusBadGateway)
 				return
 			}
 			r.mu.Lock()
-			current := r.probeDNS == challenge && r.probeSeen
+			current := r.probeDNS == challenge && r.probeSeen && !r.probeUsed && r.generation == generation
 			if current {
 				r.verified = time.Now()
 				r.verifiedProbe = challenge
+				r.probeUsed = true
 			}
 			r.mu.Unlock()
 			if !current {
@@ -97,7 +108,7 @@ func (r *runtime) control(key string) http.Handler {
 			}
 			state := r.state()
 			state.HTTPS = status
-			r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: "https_reached", Status: status})
+			r.log.write(connectionEvent{Event: "probe", Route: r.route, Result: "https_reached", Status: status, Target: r.probeEndpoint()})
 			jsonResponse(w, state)
 			return
 		case "POST /unlock":
@@ -300,6 +311,7 @@ func run() error {
 				}
 			}
 			r.expireProof(now)
+			r.expireIdle(now)
 		}
 	}
 }
