@@ -28,11 +28,11 @@ function Invoke-ScheduledNetworkRecovery($State) {
         if (-not $acquired) { return }
         $task = Get-ScheduledTask -TaskName $State.Task -TaskPath '\' -ErrorAction SilentlyContinue
         if (-not $task -or $task.Description -cne $State.Description -or (Test-RecoverySessionAlive $State)) { return }
-        if (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) {
+        if (@(Get-SessionFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) {
             $boot = (Get-CimInstance Win32_OperatingSystem -Property LastBootUpTime -OperationTimeoutSec 5).LastBootUpTime
             if ($boot -and $boot.ToUniversalTime().Ticks -gt $State.LauncherStart) {
                 # Processes from the protected session cannot survive a restart. Leave new clients alone.
-                Restore-OwnedNetworkPolicy -PreviousBoot
+                Restore-OwnedNetworkPolicy
                 Unregister-ScheduledTask -TaskName $State.Task -TaskPath '\' -Confirm:$false
                 return
             }

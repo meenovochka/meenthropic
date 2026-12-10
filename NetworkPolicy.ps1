@@ -2,6 +2,9 @@
 $marker = 'meenthropic-nrpt-loopback-v1'
 $prefix = 'meenthropic-native-v1-'
 $guardMutexName = 'Global\meenthropic-native-guard'
+$claudeFamily = 'Claude_pzs8sxrjxfjjc'
+$protectedRanges = @('0.0.0.0-127.0.0.1', '127.0.0.3-255.255.255.255', '::/128', '::1/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+$dnsBlockRanges = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 
 function Get-GuardObjectName([string]$WatchEvent, [string]$Suffix) {
     return 'Global\' + $WatchEvent.Substring('Local\'.Length) + '-' + $Suffix
@@ -44,6 +47,14 @@ function Get-OwnedFirewall([string]$Store) {
     Get-NetFirewallRule -PolicyStore $Store | Where-Object {
         $_.Group -eq $group -and $_.Name.StartsWith($prefix, [StringComparison]::Ordinal)
     }
+}
+
+function Get-SessionFirewall([string]$Store) {
+    Get-OwnedFirewall $Store | Where-Object { $_.Name -eq ($prefix + 'dns-Outbound') }
+}
+
+function Get-PersistentFirewall([string]$Store) {
+    Get-OwnedFirewall $Store | Where-Object { $_.Name -ne ($prefix + 'dns-Outbound') }
 }
 
 function Get-OwnedDns {
@@ -90,15 +101,91 @@ function Assert-GuardClientsStopped([object[]]$Rules) {
     if (Get-RecoveryCoworkService) { throw 'Завершите службу Cowork перед снятием защиты.' }
 }
 
-function Restore-OwnedNetworkPolicy([switch]$PreviousBoot) {
-    $rules = @(Get-OwnedFirewall PersistentStore)
+function Restore-OwnedNetworkPolicy {
+    $rules = @(Get-SessionFirewall PersistentStore)
     $hadDns = @(Get-OwnedDns).Count -gt 0
     if (-not $rules.Count -and -not $hadDns) { return }
-    if (-not $PreviousBoot) { Assert-GuardClientsStopped $rules }
     if ($hadDns) { Remove-OwnedDns }
     foreach ($rule in $rules) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     if ($hadDns) { Clear-DnsClientCache }
-    if (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) {
+    if (@(Get-SessionFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) {
         throw 'Остались сетевые правила meenthropic. Восстановление будет повторено.'
+    }
+}
+
+function Remove-OwnedProtection {
+    $rules = @(Get-PersistentFirewall PersistentStore)
+    if (-not $rules.Count) { return }
+    foreach ($rule in $rules) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
+    if (@(Get-PersistentFirewall PersistentStore).Count) {
+        throw 'Остались сетевые правила meenthropic. Удаление будет повторено.'
+    }
+}
+
+function Test-ExpectedRule($Rule, $Spec) {
+    if ($Rule.Enabled -ne 'True' -or $Rule.Action -ne 'Block' -or $Rule.Direction -ne $Spec.Direction -or
+        $Rule.Profile -ne 'Any') { return $false }
+    $remote = @(($Rule | Get-NetFirewallAddressFilter).RemoteAddress)
+    $normalized = @($remote | ForEach-Object { if ($_ -eq '::') { '::/128' } else { $_ } })
+    if ($normalized.Count -ne $Spec.Ranges.Count -or @(Compare-Object $normalized $Spec.Ranges).Count -gt 0) { return $false }
+    if ($Spec.Kind -eq 'Service') { $filter = $Rule | Get-NetFirewallServiceFilter }
+    else { $filter = $Rule | Get-NetFirewallApplicationFilter }
+    return ($filter.($Spec.Kind) -eq $Spec.Value)
+}
+
+
+function Sync-ExpectedRules([object[]]$Expected) {
+    $existing = @(Get-OwnedFirewall PersistentStore)
+    $desired = @{}
+    foreach ($spec in $Expected) { $desired[$spec.Key] = $true }
+    foreach ($rule in $existing) {
+        if (-not $desired.ContainsKey($rule.Name)) {
+            Remove-NetFirewallRule -InputObject $rule -Confirm:$false
+        }
+    }
+    foreach ($spec in $Expected) {
+        $stale = @($existing | Where-Object Name -eq $spec.Key)
+        if ($stale.Count -eq 1 -and (Test-ExpectedRule $stale[0] $spec)) { continue }
+        foreach ($rule in $stale) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
+        $parameters = @{
+            Name = $spec.Key; DisplayName = $spec.Key; Group = $group; PolicyStore = 'PersistentStore'
+            Direction = $spec.Direction; Action = 'Block'; Profile = 'Any'; RemoteAddress = $spec.Ranges
+        }
+        $parameters[$spec.Kind] = $spec.Value
+        New-NetFirewallRule @parameters | Out-Null
+    }
+    $installed = @(Get-OwnedFirewall PersistentStore)
+    if ($installed.Count -ne $Expected.Count) { throw 'Windows не подтвердила правила блокировки Claude.' }
+    foreach ($spec in $Expected) {
+        $rule = @($installed | Where-Object Name -eq $spec.Key)
+        if ($rule.Count -ne 1 -or -not (Test-ExpectedRule $rule[0] $spec)) {
+            throw 'Windows не подтвердила правила блокировки Claude.'
+        }
+    }
+}
+
+function Remove-OwnedUninstallEntry([string]$GuardPath) {
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\meenthropic'
+    if (-not (Test-Path -LiteralPath $key)) { return }
+    $entry = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+    if ($entry -and $entry.UninstallString -and
+        $entry.UninstallString.IndexOf($GuardPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        Remove-Item -LiteralPath $key -Force -Recurse
+    }
+}
+
+function Remove-OwnedShortcut([string]$InstallDirectory) {
+    $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
+    if ([string]::IsNullOrEmpty($programs)) { return }
+    $shortcut = Join-Path $programs 'meenthropic.lnk'
+    if (-not (Test-Path -LiteralPath $shortcut -PathType Leaf)) { return }
+    $target = [string](Join-Path $InstallDirectory 'meenthropic.exe')
+    $shell = $null
+    try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($shortcut)
+        if ([string]$link.TargetPath -eq $target) { Remove-Item -LiteralPath $shortcut -Force }
+    } finally {
+        if ($shell) { [Runtime.InteropServices.Marshal]::ReleaseComObject($shell) | Out-Null }
     }
 }

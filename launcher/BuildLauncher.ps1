@@ -37,7 +37,7 @@ try {
     $resources = foreach ($script in 'Windows.ps1', 'NetworkPolicy.ps1', 'NetworkRecovery.ps1', 'Guard.ps1', 'WatchClaude.ps1', 'StopClaude.ps1') {
         "/resource:$(Join-Path $root $script),$script"
     }
-    & $compiler @flags /reference:System.Web.Extensions.dll "/out:$(Join-Path $binaryDir 'meenthropic-guard.exe')" "/resource:$identity,build-identity" @resources @nativeSources (Join-Path $PSScriptRoot 'GuardHost.cs') @shared
+    & $compiler @flags /reference:System.Web.Extensions.dll /reference:System.Windows.Forms.dll "/win32manifest:$(Join-Path $PSScriptRoot 'Guard.manifest')" "/out:$(Join-Path $binaryDir 'meenthropic-guard.exe')" "/resource:$identity,build-identity" @resources @nativeSources (Join-Path $PSScriptRoot 'GuardHost.cs') @shared
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     foreach ($file in Get-ChildItem -LiteralPath $stagedSource -File) { [IO.File]::Delete($file.FullName) }

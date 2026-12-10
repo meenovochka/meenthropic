@@ -235,7 +235,7 @@ func run() error {
 	} else if *route != "tailscale" || *stateDir == "" || len(key) < 32 || *checkProfile || *checkEndpoint || *profilePath != "" {
 		return errors.New("Tailscale requires a state directory and local control key")
 	}
-	proxy, err := net.Listen("tcp4", "127.0.0.1:0")
+	proxy, err := net.Listen("tcp4", "127.0.0.2:0")
 	if err != nil {
 		return errors.New("cannot start the local proxy")
 	}

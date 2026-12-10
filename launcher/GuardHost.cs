@@ -1,5 +1,6 @@
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -147,9 +148,38 @@ namespace Meenthropic {
                     string result = Invoke("Guard.ps1", options);
                     return result.Contains("\"Verified\":true") ? 0 : 1;
                 }
+                if (args.Length == 1 && args[0] == "--protect") {
+                    options["Action"] = "Protect";
+                    options["Worker"] = new SwitchParameter(true);
+                    string result = Invoke("Guard.ps1", options);
+                    return result.Contains("\"Verified\":true") ? 0 : 1;
+                }
+                if (args.Length == 1 && args[0] == "--uninstall") return RunUninstall();
                 return 2;
             }
             catch { return 1; }
+        }
+
+        private static int RunUninstall() {
+            bool ok = false;
+            string message;
+            try {
+                ConfigureHost();
+                var options = new Hashtable();
+                options["Action"] = "Uninstall";
+                options["Worker"] = new SwitchParameter(true);
+                string result = Invoke("Guard.ps1", options);
+                var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(result);
+                ok = data != null && data.ContainsKey("Verified") && Convert.ToBoolean(data["Verified"]);
+                string error = data != null && data.ContainsKey("Error") ? Convert.ToString(data["Error"]) : "";
+                message = ok
+                    ? "meenthropic удалён: правила блокировки, задача восстановления, ярлык и установленные компоненты удалены, обычный DNS восстановлен. Профили и данные Claude сохранены."
+                    : (error.Length != 0 ? "Удаление не завершено: " + error : "Удаление не завершено. Повторите удаление из «Параметры Windows».");
+            } catch (Exception error) {
+                message = "Удаление не завершено: " + error.GetBaseException().Message;
+            }
+            System.Windows.Forms.MessageBox.Show(message, "meenthropic");
+            return ok ? 0 : 1;
         }
 
         private static void ConfigureHost() {

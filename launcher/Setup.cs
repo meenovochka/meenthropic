@@ -25,6 +25,7 @@ internal static class Setup {
 
     [STAThread]
     private static int Main() {
+        string protection = null;
         try {
             if (!InstalledGuard.IsAdministrator()) throw new UnauthorizedAccessException("Подтвердите установку через UAC.");
             Environment.CurrentDirectory = Environment.SystemDirectory;
@@ -33,10 +34,15 @@ internal static class Setup {
                 try { acquired = setup.WaitOne(0); }
                 catch (AbandonedMutexException) { acquired = true; }
                 if (!acquired) throw new InvalidOperationException("Установка meenthropic уже выполняется.");
-                try { Install(); }
+                try { protection = Install(); }
                 finally { setup.ReleaseMutex(); }
             }
-            MessageBox(IntPtr.Zero, "Установка завершена. Откройте meenthropic из меню «Пуск».", "meenthropic", 0x40);
+            if (protection == null) {
+                MessageBox(IntPtr.Zero, "Установка завершена. Откройте meenthropic из меню «Пуск».", "meenthropic", 0x40);
+            } else {
+                MessageBox(IntPtr.Zero, "Установка завершена, но постоянная защита не применена.\n\n" + protection +
+                    "\n\nОткройте meenthropic и подготовьте подключение либо повторите установку.", "meenthropic", 0x10);
+            }
             return 0;
         } catch (Exception error) {
             MessageBox(IntPtr.Zero, "Не удалось установить meenthropic.\n\n" + error.Message, "meenthropic", 0x10);
@@ -44,7 +50,7 @@ internal static class Setup {
         }
     }
 
-    private static void Install() {
+    private static string Install() {
         string install = InstalledGuard.InstallDirectory;
         string previous = install + ".setup-previous";
         string stage = install + ".setup-" + Guid.NewGuid().ToString("N");
@@ -84,6 +90,49 @@ internal static class Setup {
             }
             TryDeleteDirectory(previous);
         } finally { TryDeleteDirectory(stage); }
+        string protection = null;
+        try {
+            RunGuard("--release");
+            RunGuard("--protect");
+        } catch (Exception error) { protection = error.GetBaseException().Message; }
+        try { WriteUninstallEntry(install); }
+        catch (Exception error) {
+            protection = (protection ?? String.Empty) + (protection == null ? String.Empty : "\n") +
+                "Не удалось создать запись удаления: " + error.GetBaseException().Message;
+        }
+        return protection;
+    }
+
+    private static void RunGuard(string arguments) {
+        var info = new ProcessStartInfo(InstalledGuard.Path, arguments) {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Environment.SystemDirectory
+        };
+        using (var process = Process.Start(info)) {
+            if (!process.WaitForExit(120000)) {
+                try { process.Kill(); } catch { }
+                throw new TimeoutException("Административный компонент не ответил за две минуты.");
+            }
+            if (process.ExitCode != 0) throw new InvalidOperationException("Административный компонент вернул код " + process.ExitCode + ".");
+        }
+    }
+
+    private static void WriteUninstallEntry(string install) {
+        string guard = Path.Combine(install, "meenthropic-guard.exe");
+        string launcher = Path.Combine(install, "meenthropic.exe");
+        string version = String.Empty;
+        try { version = System.Diagnostics.FileVersionInfo.GetVersionInfo(launcher).ProductVersion ?? String.Empty; }
+        catch { }
+        string command = "\"" + guard + "\" --uninstall";
+        using (var key = Microsoft.Win32.Registry.LocalMachine.CreateSubKey(
+            @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\meenthropic",
+            Microsoft.Win32.RegistryKeyPermissionCheck.ReadWriteSubTree)) {
+            key.SetValue("DisplayName", "meenthropic");
+            key.SetValue("DisplayVersion", version);
+            key.SetValue("DisplayIcon", launcher + ",0");
+            key.SetValue("Publisher", "meenthropic");
+            key.SetValue("UninstallString", command);
+            key.SetValue("QuietUninstallString", command);
+        }
     }
 
     private static void AssertIdle() {

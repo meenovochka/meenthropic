@@ -100,6 +100,7 @@ $prefix = 'meenthropic-native-v1-'
 $marker = 'meenthropic-nrpt-loopback-v1'
 $script:firewall = @(
     [pscustomobject]@{ Group = $group; Name = $prefix + 'owned' },
+    [pscustomobject]@{ Group = $group; Name = $prefix + 'dns-Outbound' },
     [pscustomobject]@{ Group = 'foreign'; Name = $prefix + 'foreign' },
     [pscustomobject]@{ Group = $group; Name = 'foreign' }
 )
@@ -108,17 +109,10 @@ $script:dns = @(
     [pscustomobject]@{ DisplayName = $marker; Comment = 'foreign'; Name = 'foreign' }
 )
 $script:flushes = 0
-$script:fixtureClient = $true
 function Get-ClaudePackage { throw 'Package discovery must not be required for recovery.' }
 function Remove-NetworkRecoveryTask {}
 function Get-RecoveryCoworkService {}
-function Get-CimInstance {
-    if ($script:fixtureClient) { [pscustomobject]@{ Name='claude-ssh-proxy.exe'; ExecutablePath='C:\Fixture\claude-ssh-proxy.exe' } }
-}
 function Get-NetFirewallRule($PolicyStore) { $script:firewall }
-function Get-NetFirewallApplicationFilter {
-    [pscustomobject]@{ Program = 'C:\Fixture\claude-ssh-proxy.exe' }
-}
 function Get-DnsClientNrptRule { $script:dns }
 function Remove-NetFirewallRule($InputObject, [switch]$Confirm) {
     $script:firewall = @($script:firewall | Where-Object Name -ne $InputObject.Name)
@@ -130,15 +124,11 @@ function Remove-DnsClientNrptRule($Name, [switch]$Force, [switch]$Confirm) {
 function Clear-DnsClientCache { $script:flushes++ }
 $Action = 'Release'
 $Recovery = $true
-$blocked = $false
-try { Invoke-Guard | Out-Null } catch { $blocked = $true }
-if (-not $blocked -or $script:firewall.Count -ne 3 -or $script:dns.Count -ne 2) {
-    throw 'Recovery lifted rules with a client still running.'
-}
-$script:fixtureClient = $false
 $released = Invoke-Guard
 $again = Invoke-Guard
-if ($released.HasRules -or $again.HasRules -or $script:firewall.Count -ne 2 -or $script:dns.Count -ne 1 -or $script:flushes -ne 1) {
-    throw 'Recovery did not preserve foreign rules or was not idempotent.'
+if ($released.HasRules -or -not $released.Locked -or $again.HasRules -or -not $again.Locked -or
+    @(Get-SessionFirewall PersistentStore).Count -or $script:firewall.Count -ne 3 -or
+    $script:dns.Count -ne 1 -or $script:flushes -ne 1) {
+    throw 'Release did not preserve persistent Claude protection and foreign rules, or was not idempotent.'
 }
-'Guard recovery waited for the clients and removed only its own DNS and firewall rules.'
+'Guard release kept the persistent Claude rules and removed only the session DNS rule and its own NRPT entry.'

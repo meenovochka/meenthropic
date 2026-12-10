@@ -1,0 +1,194 @@
+﻿$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$appRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $appRoot 'Windows.ps1')
+. (Join-Path $appRoot 'NetworkPolicy.ps1')
+$parseTokens = $null
+$parseErrors = $null
+$guardScript = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $appRoot 'Guard.ps1'), [ref]$parseTokens, [ref]$parseErrors)
+if ($parseErrors) { throw $parseErrors[0] }
+foreach ($name in 'Get-GuardSpec', 'Get-ExpectedRules', 'Get-StandaloneExpectedRules', 'Get-GuardSnapshot') {
+    $definition = $guardScript.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $true)
+    . ([ScriptBlock]::Create($definition.Extent.Text))
+}
+
+$script:store = @()
+$script:nrpt = @()
+$script:flushes = 0
+$script:sabotage = $false
+function Get-ClaudePackage { throw 'Package discovery is mocked for the design test.' }
+function Test-Guard($Package) { return $false }
+function Get-ClaudeBundledCodePaths($Package) { return @() }
+function Get-NetFirewallRule([string]$PolicyStore) { return $script:store }
+function Get-NetFirewallAddressFilter([Parameter(ValueFromPipeline)]$Rule) {
+    process { [pscustomobject]@{ RemoteAddress = $Rule.RemoteAddress } }
+}
+function Get-NetFirewallApplicationFilter([Parameter(ValueFromPipeline)]$Rule) {
+    process { [pscustomobject]@{ Program = $Rule.Program; Package = $Rule.Package } }
+}
+function Get-NetFirewallServiceFilter([Parameter(ValueFromPipeline)]$Rule) {
+    process { [pscustomobject]@{ Service = $Rule.Service } }
+}
+function New-NetFirewallRule {
+    param([string]$Name, [string]$DisplayName, [string]$Group, [string]$PolicyStore, [string]$Direction,
+          [string]$Action, [string]$Profile, $RemoteAddress, $Package, $Program, $Service)
+    if ($script:sabotage) { $Action = 'Allow' }
+    $script:store += [pscustomobject]@{
+        Name = $Name; DisplayName = $DisplayName; Group = $Group; Enabled = 'True'; Action = $Action
+        Direction = $Direction; Profile = $Profile; RemoteAddress = @($RemoteAddress)
+        Program = $Program; Package = $Package; Service = $Service
+    }
+}
+function Remove-NetFirewallRule {
+    param($InputObject, [switch]$Confirm)
+    $script:store = @($script:store | Where-Object Name -ne $InputObject.Name)
+}
+function Get-DnsClientNrptRule { return $script:nrpt }
+function Remove-DnsClientNrptRule {
+    param($Name, [switch]$Force, [switch]$Confirm)
+    if (-not $Force) { throw 'The design test cannot prompt for confirmation.' }
+    $script:nrpt = @($script:nrpt | Where-Object Name -ne $Name)
+}
+function Clear-DnsClientCache { $script:flushes++ }
+
+function New-FixtureRule([string]$Name, [string]$GroupName, [string]$Direction, $Program, $Package, $Service, $Ranges) {
+    [pscustomobject]@{
+        Name = $Name; DisplayName = $Name; Group = $GroupName; Enabled = 'True'; Action = 'Block'
+        Direction = $Direction; Profile = 'Any'; RemoteAddress = @($Ranges)
+        Program = $Program; Package = $Package; Service = $Service
+    }
+}
+function Assert-Ranges($Rule, [string[]]$Expected, [string]$What) {
+    $actual = @(($Rule | Get-NetFirewallAddressFilter).RemoteAddress)
+    $normalized = @($actual | ForEach-Object { if ($_ -eq '::') { '::/128' } else { $_ } })
+    if ($normalized.Count -ne $Expected.Count -or @(Compare-Object $normalized $Expected).Count -gt 0) {
+        throw "The $What rule does not carry the expected remote addresses."
+    }
+}
+
+Import-MeenthropicWindows
+$sid = [Meenthropic.NativeWindows]::PackageSid('Claude_pzs8sxrjxfjjc')
+$package = [pscustomobject]@{
+    Family = 'Claude_pzs8sxrjxfjjc'
+    Directory = Join-Path $env:TEMP ('meenthropic-protection-' + [guid]::NewGuid().ToString('N'))
+    Executables = @('C:\Fixture\Claude\app\resources\claude.exe', 'C:\Fixture\Claude\app\resources\claude-code.exe')
+    Version = '1.2.3'
+}
+[void][IO.Directory]::CreateDirectory($package.Directory)
+try {
+    $specs = @(Get-ExpectedRules $package)
+    if ($specs.Count -ne 7) { throw 'The expected rule set does not cover the package, executables and DNS.' }
+    foreach ($spec in @($specs | Where-Object { $_.Key -ne ($prefix + 'dns-Outbound') })) {
+        if (@(Compare-Object @($spec.Ranges) @($protectedRanges)).Count -gt 0) {
+            throw 'A Claude rule does not reserve the meenthropic proxy loopback address.'
+        }
+    }
+    $dnsSpec = @($specs | Where-Object { $_.Key -eq ($prefix + 'dns-Outbound') })
+    if ($dnsSpec.Count -ne 1 -or $dnsSpec[0].Kind -ne 'Service' -or $dnsSpec[0].Value -ne 'Dnscache' -or
+        @(Compare-Object @($dnsSpec[0].Ranges) @($dnsBlockRanges)).Count -gt 0) {
+        throw 'The session DNS rule does not keep the local resolver reachable.'
+    }
+    $standalone = @(Get-StandaloneExpectedRules)
+    if ($standalone.Count -ne 2 -or @($standalone | Where-Object {
+        $_.Kind -ne 'Package' -or $_.Value -ne $sid -or
+        @(Compare-Object @($_.Ranges) @($protectedRanges)).Count -gt 0 }).Count) {
+        throw 'The standalone protection does not block the Claude package family.'
+    }
+    'The expected rules reserve 127.0.0.2 for the meenthropic proxy and keep the local DNS resolver reachable.'
+
+    $old = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $old),
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $old),
+        (New-FixtureRule ($prefix + 'exe-0-Inbound') $group 'Inbound' 'C:\Old\Claude\claude.exe' $null $null $old),
+        (New-FixtureRule ($prefix + 'exe-0-Outbound') $group 'Outbound' 'C:\Old\Claude\claude.exe' $null $null $old),
+        (New-FixtureRule ($prefix + 'exe-3-Outbound') $group 'Outbound' 'C:\Old\Claude\removed.exe' $null $null $old),
+        (New-FixtureRule 'foreign-rule' 'foreign' 'Outbound' $null $null $null $old)
+    )
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $byName = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $byName[$rule.Name] = $rule }
+    if ($byName.Count -ne 8 -or -not $byName.ContainsKey('foreign-rule') -or $byName.ContainsKey(($prefix + 'exe-3-Outbound'))) {
+        throw 'Synchronization did not keep foreign rules or did not drop rules of a previous Claude version.'
+    }
+    $packageRule = $byName[($prefix + 'package-Inbound')]
+    if ($packageRule.Package -ne $sid -or $packageRule.Action -ne 'Block') { throw 'The package rule lost its target.' }
+    Assert-Ranges $packageRule $protectedRanges 'package'
+    $exeRule = $byName[($prefix + 'exe-0-Outbound')]
+    if ($exeRule.Program -ne 'C:\Fixture\Claude\app\resources\claude.exe') { throw 'The executable rule kept a stale path.' }
+    Assert-Ranges $exeRule $protectedRanges 'executable'
+    $dnsRule = $byName[($prefix + 'dns-Outbound')]
+    if ($dnsRule.Service -ne 'Dnscache') { throw 'The session DNS rule lost its service.' }
+    Assert-Ranges $dnsRule $dnsBlockRanges 'DNS'
+    'An update from an earlier build replaced stale Claude rules and preserved foreign ones.'
+
+    $script:sabotage = $true
+    $script:store = @()
+    $failed = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $failed = $true }
+    $script:sabotage = $false
+    if (-not $failed) { throw 'Synchronization accepted rules that Windows did not confirm as blocking.' }
+    'Synchronization failed closed when Windows did not confirm blocking rules.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges),
+        (New-FixtureRule 'foreign-rule' 'foreign' 'Outbound' $null $null $null $old)
+    )
+    $script:nrpt = @(
+        [pscustomobject]@{ DisplayName = $marker; Comment = $marker; Name = 'owned' },
+        [pscustomobject]@{ DisplayName = $marker; Comment = 'foreign'; Name = 'foreign' }
+    )
+    Restore-OwnedNetworkPolicy
+    if (@(Get-SessionFirewall PersistentStore).Count -or
+        @($script:nrpt | Where-Object Name -ne 'foreign').Count -or $script:flushes -ne 1 -or
+        @(Get-PersistentFirewall PersistentStore).Count -ne 1) {
+        throw 'Restore did not lift only the session DNS state.'
+    }
+    Remove-OwnedProtection
+    $remaining = @(Get-NetFirewallRule PersistentStore)
+    if ($remaining.Count -ne 1 -or $remaining[0].Name -ne 'foreign-rule' -or
+        @(Get-PersistentFirewall PersistentStore).Count) {
+        throw 'Uninstall cleanup did not remove only the owned persistent rules.'
+    }
+    Remove-OwnedProtection
+    if (@(Get-NetFirewallRule PersistentStore).Count -ne 1) { throw 'The second cleanup run changed foreign rules.' }
+    'Exit lifted the session state while persistent protection survived, and uninstall removed only owned rules.'
+
+    $script:nrpt = @()
+    $script:flushes = 0
+    $script:store = @(New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $protectedRanges)
+    $snapshot = Get-GuardSnapshot
+    if ($snapshot.Armed -or $snapshot.HasRules -or -not $snapshot.Locked) {
+        throw 'A persistent-only installation was not reported as locked protection.'
+    }
+    $script:store += New-FixtureRule ($prefix + 'dns-Outbound') $group 'Outbound' $null $null 'Dnscache' $dnsBlockRanges
+    $snapshot = Get-GuardSnapshot
+    if (-not $snapshot.HasRules -or -not $snapshot.Locked -or $snapshot.Armed) {
+        throw 'The snapshot did not separate the session state from the persistent protection.'
+    }
+    $script:store = @()
+    $snapshot = Get-GuardSnapshot
+    if ($snapshot.HasRules -or $snapshot.Locked) { throw 'An idle machine was reported as protected.' }
+    'The snapshot separates persistent protection from the session state.'
+
+    $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\meenthropic'
+    $entryExisted = Test-Path -LiteralPath $key
+    $programs = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
+    $shortcut = Join-Path $programs 'meenthropic.lnk'
+    $shortcutExisted = Test-Path -LiteralPath $shortcut -PathType Leaf
+    Remove-OwnedUninstallEntry 'C:\__meenthropic_missing__\meenthropic-guard.exe'
+    Remove-OwnedShortcut (Join-Path $env:TEMP 'meenthropic-protection-missing')
+    if ((Test-Path -LiteralPath $key) -ne $entryExisted -or
+        (Test-Path -LiteralPath $shortcut -PathType Leaf) -ne $shortcutExisted) {
+        throw 'Cleanup removed an uninstall entry or shortcut that does not belong to this installation.'
+    }
+    'Uninstall entry and shortcut cleanup stayed scoped to a matching installation.'
+} finally {
+    [void][IO.Directory]::Delete($package.Directory)
+}
+'Persistent protection design tests passed.'

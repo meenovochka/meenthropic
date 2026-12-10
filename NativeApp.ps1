@@ -206,7 +206,7 @@ function Start-Engine([string]$Profile, [string]$Transport = 'wireguard') {
             throw 'Сетевое ядро не запустилось.'
         }
         $registration = $line.Result | ConvertFrom-Json
-        if ($registration.control -notmatch '^http://127\.0\.0\.1:\d+$' -or $registration.proxy -notmatch '^127\.0\.0\.1:\d+$') {
+        if ($registration.control -notmatch '^http://127\.0\.0\.1:\d+$' -or $registration.proxy -notmatch '^127\.0\.0\.2:\d+$') {
             throw 'Не удалось получить подтверждение локальных слушателей.'
         }
         [pscustomobject]@{ Process = $process; Key = $key; Url = $registration.control; Proxy = $registration.proxy }
@@ -398,13 +398,15 @@ function Read-Policy {
             if ($script:exiting) { Complete-AppExit }
         } elseif ($script:guard.HasRules) {
             $ui.Message.Text = 'Найдены правила предыдущего сеанса. Подготовьте подключение или завершите защиту.'
+        } elseif ($script:guard.Locked) {
+            $ui.Message.Text = 'Постоянная защита Claude активна. Подготовьте подключение для защищённого сеанса.'
         } elseif ($script:connectionFailed -and -not $script:engine) {
             $ui.Message.Text = 'Сетевое ядро остановлено. DNS и правила Windows восстановлены.'
         }
     } catch {
         if ($job.Action -eq 'Arm' -or $job.Action -eq 'Release') {
             $script:checked = $null
-            $script:guard = [pscustomobject]@{ Armed = $false; HasRules = $true }
+            $script:guard = [pscustomobject]@{ Armed = $false; HasRules = $true; Locked = $false }
             if ($job.Action -eq 'Arm') { try { Lock-Client } catch { } }
         }
         if ($job.Action -ne 'Inspect') { $script:connectionFailed = $true }
@@ -515,7 +517,7 @@ function Complete-AppExit {
 }
 
 function Complete-AppExitNetwork {
-    if (@(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count) {
+    if (@(Get-OwnedDns).Count -or @(Get-SessionFirewall PersistentStore).Count) {
         Invoke-Policy Release
     } else {
         Complete-AppExit
@@ -545,7 +547,7 @@ function Request-AppExit {
     try {
         Stop-PolicyInspection
         Update-View
-        $hasRules = @(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count
+        $hasRules = @(Get-OwnedDns).Count -or @(Get-SessionFirewall PersistentStore).Count
         $managedClaude = $script:launched -or $script:claudeJob -or $hasRules
         try { Lock-Client } catch { $ui.Message.Text = $_.Exception.Message }
         Stop-ClaudeJob

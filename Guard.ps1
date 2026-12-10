@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Inspect', 'Arm', 'Release', 'Recover')][string]$Action = 'Inspect',
+    [ValidateSet('Inspect', 'Arm', 'Release', 'Recover', 'Protect', 'Uninstall')][string]$Action = 'Inspect',
     [switch]$Worker,
     [switch]$Recovery,
     [int]$LauncherPid,
@@ -23,11 +23,9 @@ if ($embedded) {
     . (Join-Path $PSScriptRoot 'NetworkPolicy.ps1')
 }
 
-$outsideLoopback = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
-
 function Get-GuardSpec($Package) {
     Import-MeenthropicWindows
-    [pscustomobject]@{ Key = 'package'; Kind = 'Package'; Value = [Meenthropic.NativeWindows]::PackageSid($Package.Family) }
+    [pscustomobject]@{ Key = 'package'; Kind = 'Package'; Value = [Meenthropic.NativeWindows]::PackageSid($Package.Family); Ranges = $protectedRanges }
     $executables = @($Package.Executables)
     foreach ($rel in 'app\resources\claude.exe', 'app\resources\claude-code.exe', 'app\resources\cowork-svc.exe') {
         $candidate = Join-Path $Package.Directory $rel
@@ -35,9 +33,9 @@ function Get-GuardSpec($Package) {
     }
     $executables = @($executables + @(Get-ClaudeBundledCodePaths $Package) | Sort-Object -Unique)
     for ($index = 0; $index -lt $executables.Count; $index++) {
-        [pscustomobject]@{ Key = ('exe-' + $index); Kind = 'Program'; Value = $executables[$index] }
+        [pscustomobject]@{ Key = ('exe-' + $index); Kind = 'Program'; Value = $executables[$index]; Ranges = $protectedRanges }
     }
-    [pscustomobject]@{ Key = 'dns'; Kind = 'Service'; Value = 'Dnscache' }
+    [pscustomobject]@{ Key = 'dns'; Kind = 'Service'; Value = 'Dnscache'; Ranges = $dnsBlockRanges }
 }
 
 function Get-ExpectedRules($Package) {
@@ -46,7 +44,7 @@ function Get-ExpectedRules($Package) {
         foreach ($direction in $directions) {
             [pscustomobject]@{
                 Key = $prefix + $spec.Key + '-' + $direction; Direction = $direction
-                Kind = $spec.Kind; Value = $spec.Value
+                Kind = $spec.Kind; Value = $spec.Value; Ranges = $spec.Ranges
             }
         }
     }
@@ -59,6 +57,15 @@ function Assert-Profiles {
     }
 }
 
+function Get-StandaloneExpectedRules {
+    Import-MeenthropicWindows
+    $value = [Meenthropic.NativeWindows]::PackageSid($claudeFamily)
+    @(
+        [pscustomobject]@{ Key = $prefix + 'package-Inbound'; Direction = 'Inbound'; Kind = 'Package'; Value = $value; Ranges = $protectedRanges },
+        [pscustomobject]@{ Key = $prefix + 'package-Outbound'; Direction = 'Outbound'; Kind = 'Package'; Value = $value; Ranges = $protectedRanges }
+    )
+}
+
 function Test-Guard($Package) {
     Assert-Profiles
     $rules = @(Get-OwnedFirewall ActiveStore)
@@ -66,14 +73,7 @@ function Test-Guard($Package) {
     if ($rules.Count -ne $expected.Count) { return $false }
     foreach ($spec in $expected) {
         $rule = @($rules | Where-Object Name -eq $spec.Key)
-        if ($rule.Count -ne 1 -or $rule[0].Enabled -ne 'True' -or $rule[0].Action -ne 'Block' -or
-            $rule[0].Direction -ne $spec.Direction -or $rule[0].Profile -ne 'Any') { return $false }
-        $remote = @(($rule[0] | Get-NetFirewallAddressFilter).RemoteAddress)
-        $normalized = @($remote | ForEach-Object { if ($_ -eq '::') { '::/128' } else { $_ } })
-        if ($normalized.Count -ne $outsideLoopback.Count -or @(Compare-Object $normalized $outsideLoopback).Count -gt 0) { return $false }
-        if ($spec.Kind -eq 'Service') { $filter = $rule[0] | Get-NetFirewallServiceFilter }
-        else { $filter = $rule[0] | Get-NetFirewallApplicationFilter }
-        if ($filter.($spec.Kind) -ne $spec.Value) { return $false }
+        if ($rule.Count -ne 1 -or -not (Test-ExpectedRule $rule[0] $spec)) { return $false }
     }
     $own = @(Get-OwnedDns)
     $effective = @(Get-DnsClientNrptPolicy -Effective)
@@ -83,12 +83,16 @@ function Test-Guard($Package) {
 }
 
 function Get-GuardSnapshot {
-    $rules = @(Get-OwnedFirewall PersistentStore)
+    $persistent = @(Get-PersistentFirewall PersistentStore)
+    $session = @(Get-SessionFirewall PersistentStore)
     $dns = @(Get-OwnedDns)
-    if ($rules.Count -eq 0 -and $dns.Count -eq 0) { return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = '' } }
+    $locked = $persistent.Count -gt 0
+    if ($session.Count -eq 0 -and $dns.Count -eq 0) {
+        return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = ''; Locked = $locked }
+    }
     $version = ''
     try { $package = Get-ClaudePackage; $version = $package.Version; $armed = Test-Guard $package } catch { $armed = $false }
-    [pscustomobject]@{ Armed = $armed; HasRules = $true; Version = $version }
+    [pscustomobject]@{ Armed = $armed; HasRules = $true; Version = $version; Locked = $locked }
 }
 
 function Assert-Administrator {
@@ -152,6 +156,28 @@ function Test-GuardSessionOwner {
     finally { $ready.Dispose() }
 }
 
+function Invoke-OwnedUninstall {
+    foreach ($name in 'meenthropic', 'meenthropic-network') {
+        if (Get-Process -Name $name -ErrorAction SilentlyContinue) {
+            throw 'Выйдите из meenthropic через значок в трее и повторите удаление.'
+        }
+    }
+    Restore-OwnedNetworkPolicy
+    try { Remove-NetworkRecoveryTask } catch { Write-Verbose $_.Exception.Message }
+    Assert-GuardClientsStopped @(Get-OwnedFirewall PersistentStore)
+    Remove-OwnedProtection
+    $install = Split-Path -Parent ([Meenthropic.InstalledGuard]::Path)
+    Remove-OwnedShortcut $install
+    Remove-OwnedUninstallEntry ([Meenthropic.InstalledGuard]::Path)
+    foreach ($item in @(Get-ChildItem -LiteralPath $install -Force)) {
+        if ($item.Name -eq 'meenthropic-guard.exe') { continue }
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+    }
+    $command = '$path = ''' + $install + '''; for ($i = 0; $i -lt 90; $i++) { if (-not (Test-Path -LiteralPath $path)) { break }; Start-Sleep -Seconds 2; Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue }'
+    Start-Process -FilePath (Join-Path $env:windir 'System32\WindowsPowerShell\v1.0\powershell.exe') `
+        -WindowStyle Hidden -ArgumentList @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', $command)
+}
+
 function Invoke-Guard {
     if ($Action -eq 'Recover') {
         if (-not $LauncherPid -or -not $EnginePid -or -not $ClaudeWatchEvent -or -not $EnginePath) {
@@ -163,7 +189,10 @@ function Invoke-Guard {
             LauncherPid = $LauncherPid; LauncherStart = $LauncherStart; EnginePid = $EnginePid; EngineStart = $EngineStart
             EnginePath = $EnginePath
         })
-        return [pscustomobject]@{ Armed = $false; HasRules = $true; Version = '' }
+        return [pscustomobject]@{
+            Armed = $false; HasRules = $false; Version = ''
+            Locked = @(Get-PersistentFirewall PersistentStore).Count -gt 0
+        }
     }
     if ($Action -eq 'Inspect') { return Get-GuardSnapshot }
     $mutex = [Threading.Mutex]::new($false, $guardMutexName)
@@ -176,7 +205,28 @@ function Invoke-Guard {
         if ($Action -eq 'Release') {
             Restore-OwnedNetworkPolicy
             try { Remove-NetworkRecoveryTask } catch { Write-Verbose $_.Exception.Message }
-            return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = '' }
+            return [pscustomobject]@{
+                Armed = $false; HasRules = $false; Version = ''
+                Locked = @(Get-PersistentFirewall PersistentStore).Count -gt 0
+            }
+        }
+        if ($Action -eq 'Protect') {
+            $package = $null
+            try { $package = Get-ClaudePackage } catch { }
+            if ($package) {
+                Sync-ExpectedRules @(Get-ExpectedRules $package | Where-Object { $_.Kind -ne 'Service' })
+            } else {
+                Sync-ExpectedRules @(Get-StandaloneExpectedRules)
+            }
+            return [pscustomobject]@{
+                Armed = $false; HasRules = $false
+                Version = if ($package) { $package.Version } else { '' }
+                Locked = $true
+            }
+        }
+        if ($Action -eq 'Uninstall') {
+            Invoke-OwnedUninstall
+            return [pscustomobject]@{ Armed = $false; HasRules = $false; Version = ''; Locked = $false; Uninstalled = $true }
         }
 
         if (-not $LauncherPid -or -not $EnginePid -or -not $ClaudeWatchEvent) {
@@ -200,37 +250,23 @@ function Invoke-Guard {
         if (-not (Test-RecoverySessionAlive $state)) { throw 'Лаунчер, сетевое ядро или наблюдатель завершились до установки правил.' }
         if (Test-ClaudeRunning) { throw 'Полностью завершите Claude Desktop, включая значок в трее.' }
         $package = Get-ClaudePackage
-        $armed = [pscustomobject]@{ Armed = $true; HasRules = $true; Version = $package.Version }
+        $armed = [pscustomobject]@{ Armed = $true; HasRules = $true; Version = $package.Version; Locked = $true }
         $alreadyArmed = Test-Guard $package
-        if (-not $alreadyArmed -and (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count)) {
-            throw 'Найдены частичные правила meenthropic. Восстановите сети через «Завершить защиту», затем запустите её заново.'
-        }
-        if (-not $alreadyArmed -and (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count)) {
+        if (-not $alreadyArmed -and (@(Get-OwnedDns).Count -eq 0) -and
+            (@(Get-DnsClientNrptPolicy -Effective).Count -or @(Get-DnsClientNrptRule).Count)) {
             throw 'На ПК уже настроена политика NRPT. meenthropic не будет изменять её автоматически.'
         }
         Register-NetworkRecoveryTask $state
         if ($alreadyArmed) { return $armed }
-        $created = [Collections.Generic.List[string]]::new()
-        $dnsAdded = $false
         try {
-            foreach ($spec in @(Get-ExpectedRules $package)) {
-                $parameters = @{
-                    Name = $spec.Key; DisplayName = $spec.Key; Group = $group; PolicyStore = 'PersistentStore'
-                    Direction = $spec.Direction; Action = 'Block'; Profile = 'Any'; RemoteAddress = $outsideLoopback
-                }
-                $parameters[$spec.Kind] = $spec.Value
-                New-NetFirewallRule @parameters | Out-Null
-                $created.Add($spec.Key)
+            Sync-ExpectedRules @(Get-ExpectedRules $package)
+            if (@(Get-OwnedDns).Count -eq 0) {
+                Add-DnsClientNrptRule -Namespace '.' -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
             }
-            Add-DnsClientNrptRule -Namespace '.' -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker | Out-Null
-            $dnsAdded = $true
             Clear-DnsClientCache
             if (-not (Test-Guard $package)) { throw 'Windows не подтвердила сетевые правила. Claude остаётся закрыт.' }
         } catch {
-            if (-not (Test-ClaudeRunning)) {
-                if ($dnsAdded) { Remove-OwnedDns }
-                foreach ($name in $created) { Remove-NetFirewallRule -Name $name -PolicyStore PersistentStore -Confirm:$false }
-            }
+            Restore-OwnedNetworkPolicy
             throw
         }
         return $armed
@@ -266,9 +302,9 @@ try {
         }
     } else {
         $snapshot = Invoke-Guard
-        $resultData = [ordered]@{ Armed = $snapshot.Armed; HasRules = $snapshot.HasRules; Version = $snapshot.Version; Error = ''; Verified = $true }
+        $resultData = [ordered]@{ Armed = $snapshot.Armed; HasRules = $snapshot.HasRules; Version = $snapshot.Version; Locked = $snapshot.Locked; Error = ''; Verified = $true }
     }
 } catch {
-    $resultData = [ordered]@{ Armed = $false; HasRules = $true; Version = ''; Error = $_.Exception.Message; Verified = $false }
+    $resultData = [ordered]@{ Armed = $false; HasRules = $true; Version = ''; Locked = $false; Error = $_.Exception.Message; Verified = $false }
 }
 $resultData | ConvertTo-Json -Compress

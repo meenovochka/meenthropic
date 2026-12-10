@@ -6,7 +6,7 @@ $appRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $appRoot 'Windows.ps1')
 . (Join-Path $appRoot 'NetworkPolicy.ps1')
 . (Join-Path $appRoot 'NetworkRecovery.ps1')
-if (@(Get-OwnedDns).Count -or @(Get-OwnedFirewall PersistentStore).Count -or (Test-ClaudeRunning)) {
+if (@(Get-OwnedDns).Count -or @(Get-SessionFirewall PersistentStore).Count -or (Test-ClaudeRunning)) {
     throw 'The Windows integration test needs an idle Claude and meenthropic session.'
 }
 if (Get-ScheduledTask -TaskName $recoveryTask -TaskPath '\' -ErrorAction SilentlyContinue) {
@@ -31,6 +31,7 @@ $state = [pscustomobject]@{
     ClaudeWatchEvent = $watchEvent
 }
 $ownedFirewall = 'meenthropic-native-v1-it-' + $id
+$sessionFirewall = $prefix + 'dns-Outbound'
 $foreignFirewall = $itPrefix + 'foreign'
 $foreignMarker = $itPrefix + 'another-dns'
 $processes = [Collections.Generic.List[Diagnostics.Process]]::new()
@@ -46,12 +47,13 @@ function Wait-Until([scriptblock]$Condition) {
     throw 'Timed out waiting for the real Windows recovery task.'
 }
 function New-OwnedFixtureRules {
-    New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
+    New-NetFirewallRule -Name $sessionFirewall -DisplayName $sessionFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
     $nrptNames.Add((Add-DnsClientNrptRule -Namespace ".$itPrefix.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $marker -PassThru).Name)
 }
 function Test-TaskRemoved { return -not (Get-ScheduledTask -TaskName $state.Task -TaskPath '\' -ErrorAction SilentlyContinue) }
 function Assert-Restored {
-    if (@(Get-OwnedFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) { throw 'The production recovery code left fixture rules behind.' }
+    if (@(Get-SessionFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) { throw 'The production recovery code left session fixtures behind.' }
+    if (-not (Get-NetFirewallRule -Name $ownedFirewall -ErrorAction SilentlyContinue)) { throw 'Recovery removed the persistent Claude protection.' }
     if (-not (Get-NetFirewallRule -Name $foreignFirewall -ErrorAction SilentlyContinue) -or
         -not @(Get-DnsClientNrptRule | Where-Object Comment -eq $foreignMarker).Count) { throw 'Recovery removed an unrelated rule.' }
 }
@@ -87,15 +89,14 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     $processes.Add($client)
     $job.Attach($client)
 
+    New-NetFirewallRule -Name $ownedFirewall -DisplayName $ownedFirewall -Group $group -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
     New-OwnedFixtureRules
     New-NetFirewallRule -Name $foreignFirewall -DisplayName $foreignFirewall -Group 'meenthropic Windows integration control' -Program $fixtureProgram -Direction Outbound -Action Block -Enabled False | Out-Null
     Add-DnsClientNrptRule -Namespace ".foreign-$id.invalid" -NameServers @('127.0.0.1') -DisplayName $marker -Comment $foreignMarker | Out-Null
-    $blocked = $false
-    try { Restore-OwnedNetworkPolicy } catch {
-        if ($_.Exception.Message -notmatch 'Claude') { throw }
-        $blocked = $true
-    }
-    if (-not $blocked -or -not @(Get-OwnedDns).Count) { throw 'Recovery lifted rules while a recorded program was alive.' }
+    Restore-OwnedNetworkPolicy
+    if (@(Get-SessionFirewall PersistentStore).Count -or @(Get-OwnedDns).Count) { throw 'Restore left session fixtures behind while a recorded program was alive.' }
+    if (-not (Get-NetFirewallRule -Name $ownedFirewall -ErrorAction SilentlyContinue)) { throw 'Restore removed the persistent Claude protection.' }
+    New-OwnedFixtureRules
 
     Register-NetworkRecoveryTask $state $helper
     $action = (Get-ScheduledTask -TaskName $state.Task).Actions[0]
@@ -149,7 +150,7 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
         try { if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) } }
         finally { $process.Dispose() }
     }
-    foreach ($ruleName in $ownedFirewall, $foreignFirewall) {
+    foreach ($ruleName in $ownedFirewall, $sessionFirewall, $foreignFirewall) {
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($rule) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     }
@@ -162,4 +163,4 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
     foreach ($file in $fixtureProgram, $watchScript) { [IO.File]::Delete($file) }
     [IO.Directory]::Delete($temp)
 }
-'Windows Task Scheduler, live watcher crash, previous-boot recovery with a new client, scoped Firewall/NRPT and client isolation passed.'
+'Windows Task Scheduler, live watcher crash, previous-boot recovery with a new client, persistent protection survival and scoped Firewall/NRPT cleanup passed.'
