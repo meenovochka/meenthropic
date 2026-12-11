@@ -3,7 +3,7 @@ $marker = 'meenthropic-nrpt-loopback-v1'
 $prefix = 'meenthropic-native-v1-'
 $guardMutexName = 'Global\meenthropic-native-guard'
 $claudeFamily = 'Claude_pzs8sxrjxfjjc'
-$protectedRanges = @('0.0.0.0-127.0.0.1', '127.0.0.3-255.255.255.255', '::/128', '::1/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
+$protectedRanges = @('0.0.0.0-127.0.0.1', '127.0.0.3-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 $dnsBlockRanges = @('0.0.0.0-126.255.255.255', '128.0.0.0-255.255.255.255', '::/128', '::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 
 function Get-GuardObjectName([string]$WatchEvent, [string]$Suffix) {
