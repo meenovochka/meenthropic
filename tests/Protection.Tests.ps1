@@ -23,11 +23,16 @@ $script:flushes = 0
 $script:sabotage = $false
 $script:failPattern = $null
 $script:failRename = $false
+$script:activeStore = $null
+$script:activateNewRules = $false
 $script:firewallEnabled = $true
 function Get-ClaudePackage { throw 'Package discovery is mocked for the design test.' }
 function Test-Guard($Package) { return $false }
 function Get-ClaudeBundledCodePaths($Package) { return @() }
-function Get-NetFirewallRule([string]$PolicyStore) { return $script:store }
+function Get-NetFirewallRule([string]$PolicyStore) {
+    if ($PolicyStore -eq 'ActiveStore' -and $null -ne $script:activeStore) { return $script:activeStore }
+    return $script:store
+}
 function Get-NetFirewallAddressFilter([Parameter(ValueFromPipeline)]$Rule) {
     process { [pscustomobject]@{ RemoteAddress = $Rule.RemoteAddress } }
 }
@@ -49,16 +54,25 @@ function Rename-NetFirewallRule([string]$Name, [string]$NewName) {
     if ($script:failRename) { throw 'Mocked Windows failure while renaming the rule.' }
     $script:store = @($script:store | ForEach-Object { if ($_.Name -eq $Name) { $_.Name = $NewName }; $_ })
 }
+function Copy-FixtureRule($Rule) {
+    [pscustomobject]@{
+        Name = $Rule.Name; DisplayName = $Rule.DisplayName; Group = $Rule.Group; Enabled = $Rule.Enabled
+        Action = $Rule.Action; Direction = $Rule.Direction; Profile = $Rule.Profile
+        RemoteAddress = @($Rule.RemoteAddress); Program = $Rule.Program; Package = $Rule.Package; Service = $Rule.Service
+    }
+}
 function New-NetFirewallRule {
     param([string]$Name, [string]$DisplayName, [string]$Group, [string]$PolicyStore, [string]$Direction,
           [string]$Action, [string]$Profile, $RemoteAddress, $Package, $Program, $Service)
     if ($script:failPattern -and $Name -like $script:failPattern) { throw 'Mocked Windows failure while creating the rule.' }
     if ($script:sabotage) { $Action = 'Allow' }
-    $script:store += [pscustomobject]@{
+    $record = [pscustomobject]@{
         Name = $Name; DisplayName = $DisplayName; Group = $Group; Enabled = 'True'; Action = $Action
         Direction = $Direction; Profile = $Profile; RemoteAddress = @($RemoteAddress)
         Program = $Program; Package = $Package; Service = $Service
     }
+    $script:store += $record
+    if ($null -ne $script:activeStore -and $script:activateNewRules) { $script:activeStore += (Copy-FixtureRule $record) }
 }
 function Remove-NetFirewallRule {
     param($InputObject, [switch]$Confirm)
@@ -205,6 +219,70 @@ try {
         throw 'The retry after a rename failure did not converge to the confirmed permanent rule set.'
     }
     'A rename failure after the old rule was removed kept the confirmed replacement in force, and a retry converged.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $old)
+    )
+    $script:activeStore = @($script:store | ForEach-Object { Copy-FixtureRule $_ })
+    $script:activateNewRules = $false
+    $lagged = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $lagged = $true }
+    if (-not $lagged) { throw 'Synchronization confirmed a replacement that was not active in ActiveStore.' }
+    $heldOld = @($script:store | Where-Object Name -eq ($prefix + 'package-Outbound'))
+    if ($heldOld.Count -ne 1 -or $heldOld[0].Action -ne 'Block' -or
+        @(Compare-Object @($heldOld[0].RemoteAddress) $old).Count -gt 0) {
+        throw 'An inactive replacement removed or weakened the working outbound block.'
+    }
+    'A replacement written but not active kept the working outbound block in place.'
+
+    $lagged = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $lagged = $true }
+    $pending = @($script:store | Where-Object { $_.Name -like ($prefix + 'package-Outbound-replace-*') })
+    if (-not $lagged -or $pending.Count -ne 1 -or
+        @($script:store | Where-Object Name -eq ($prefix + 'package-Outbound')).Count -ne 1) {
+        throw 'The retry did not reuse the single pending replacement while it stayed inactive.'
+    }
+    'A retry while the replacement stayed inactive reused the pending rule and kept the old block.'
+
+    foreach ($temp in $pending) { $script:activeStore += (Copy-FixtureRule $temp) }
+    $script:activateNewRules = $true
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $converged = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $converged[$rule.Name] = $rule }
+    if ($converged.Count -ne 7 -or @($converged.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        $converged[($prefix + 'package-Outbound')].Action -ne 'Block' -or
+        @(Compare-Object @($converged[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0) {
+        throw 'The synchronization after activation did not converge without leftovers.'
+    }
+    $script:activeStore = $null
+    $script:activateNewRules = $false
+    'Once the replacement became active, synchronization converged with no temporary leftovers.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $old),
+        (New-FixtureRule ($prefix + 'package-Outbound-replace-abandoned') $group 'Outbound' $null $sid $null $protectedRanges)
+    )
+    $abandoned = @($script:store | Where-Object Name -like '*-replace-abandoned')
+    $abandoned[0].Action = 'Allow'
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $healed = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $healed[$rule.Name] = $rule }
+    if ($healed.Count -ne 7 -or @($healed.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        $healed[($prefix + 'package-Outbound')].Action -ne 'Block' -or
+        @(Compare-Object @($healed[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0) {
+        throw 'Recovery did not replace a temporary rule with invalid filters and clean it up.'
+    }
+    $script:store += (New-FixtureRule ($prefix + 'package-Outbound-replace-straggler') $group 'Outbound' $null $sid $null $old)
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $swept = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $swept[$rule.Name] = $rule }
+    if ($swept.Count -ne 7 -or @($swept.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        $swept[($prefix + 'package-Outbound')].Action -ne 'Block' -or
+        @(Compare-Object @($swept[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0) {
+        throw 'A straggler temporary rule survived synchronization with a correct permanent rule.'
+    }
+    'Invalid temporary rules were replaced and cleaned up, including stragglers beside a correct permanent rule.'
 
     $script:store = @(
         (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
