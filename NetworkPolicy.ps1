@@ -180,10 +180,20 @@ function Sync-ExpectedRules([object[]]$Expected) {
             foreach ($rule in $stale) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
             Rename-NetFirewallRule -Name $replacement.Name -NewName $spec.Key
         }
-        foreach ($rule in @(Get-OwnedFirewall PersistentStore | Where-Object {
+        $leftovers = @(Get-OwnedFirewall PersistentStore | Where-Object {
             $_.Name.StartsWith($spec.Key + '-replace-', [StringComparison]::Ordinal)
-        })) {
-            Remove-NetFirewallRule -InputObject $rule -Confirm:$false
+        })
+        if ($leftovers.Count) {
+            $confirmed = $false
+            for ($attempt = 0; $attempt -lt 20 -and -not $confirmed; $attempt++) {
+                $active = @(Get-OwnedFirewall ActiveStore | Where-Object Name -eq $spec.Key)
+                if ($active.Count -eq 1 -and (Test-ExpectedRule $active[0] $spec)) { $confirmed = $true; break }
+                Start-Sleep -Milliseconds 500
+            }
+            if (-not $confirmed) {
+                throw 'Windows не подтвердила постоянное правило блокировки Claude в ActiveStore. Временная блокировка сохранена.'
+            }
+            foreach ($rule in $leftovers) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
         }
     }
     $installed = @(Get-OwnedFirewall PersistentStore)

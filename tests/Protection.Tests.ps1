@@ -53,6 +53,9 @@ function Get-NetFirewallProfile([string]$PolicyStore) {
 function Rename-NetFirewallRule([string]$Name, [string]$NewName) {
     if ($script:failRename) { throw 'Mocked Windows failure while renaming the rule.' }
     $script:store = @($script:store | ForEach-Object { if ($_.Name -eq $Name) { $_.Name = $NewName }; $_ })
+    if ($null -ne $script:activeStore) {
+        $script:activeStore = @($script:activeStore | ForEach-Object { if ($_.Name -eq $Name) { $_.Name = $NewName }; $_ })
+    }
 }
 function Copy-FixtureRule($Rule) {
     [pscustomobject]@{
@@ -77,6 +80,9 @@ function New-NetFirewallRule {
 function Remove-NetFirewallRule {
     param($InputObject, [switch]$Confirm)
     $script:store = @($script:store | Where-Object Name -ne $InputObject.Name)
+    if ($null -ne $script:activeStore) {
+        $script:activeStore = @($script:activeStore | Where-Object Name -ne $InputObject.Name)
+    }
 }
 function Get-DnsClientNrptRule { return $script:nrpt }
 function Remove-DnsClientNrptRule {
@@ -283,6 +289,37 @@ try {
         throw 'A straggler temporary rule survived synchronization with a correct permanent rule.'
     }
     'Invalid temporary rules were replaced and cleaned up, including stragglers beside a correct permanent rule.'
+
+    $script:store = @(
+        (New-FixtureRule ($prefix + 'package-Outbound') $group 'Outbound' $null $sid $null $protectedRanges),
+        (New-FixtureRule ($prefix + 'package-Outbound-replace-lagged') $group 'Outbound' $null $sid $null $protectedRanges)
+    )
+    $script:activeStore = @(Copy-FixtureRule (@($script:store | Where-Object Name -like '*-replace-lagged'))[0])
+    $script:activateNewRules = $true
+    $lagged = $false
+    try { Sync-ExpectedRules @(Get-ExpectedRules $package) } catch { $lagged = $true }
+    if (-not $lagged) { throw 'Synchronization removed a temporary block while the permanent rule was not active yet.' }
+    if (@($script:store | Where-Object Name -like '*-replace-lagged').Count -ne 1 -or
+        @($script:activeStore | Where-Object Name -like '*-replace-lagged').Count -ne 1) {
+        throw 'The timeout did not keep the temporary block that was still in effect.'
+    }
+    if (@($script:activeStore | Where-Object Name -eq ($prefix + 'package-Outbound')).Count) {
+        throw 'The permanent rule was treated as active before Windows activated it.'
+    }
+    'A leftover temporary rule survived the timeout while the permanent rule was not yet active.'
+    $script:activeStore += (Copy-FixtureRule (@($script:store | Where-Object Name -eq ($prefix + 'package-Outbound'))[0]))
+    Sync-ExpectedRules @(Get-ExpectedRules $package)
+    $sweptStores = @{}
+    foreach ($rule in @(Get-NetFirewallRule PersistentStore)) { $sweptStores[$rule.Name] = $rule }
+    if ($sweptStores.Count -ne 7 -or @($sweptStores.Keys | Where-Object { $_ -like '*-replace-*' }).Count -gt 0 -or
+        $sweptStores[($prefix + 'package-Outbound')].Action -ne 'Block' -or
+        @(Compare-Object @($sweptStores[($prefix + 'package-Outbound')].RemoteAddress) $protectedRanges).Count -gt 0 -or
+        @($script:activeStore | Where-Object Name -like '*-replace-*').Count) {
+        throw 'The follow-up synchronization did not remove the leftover after the permanent rule became active.'
+    }
+    $script:activeStore = $null
+    $script:activateNewRules = $false
+    'Once the permanent rule became active, the leftover temporary block was removed from both stores.'
 
     $script:store = @(
         (New-FixtureRule ($prefix + 'package-Inbound') $group 'Inbound' $null $sid $null $protectedRanges),
