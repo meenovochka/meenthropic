@@ -355,6 +355,9 @@
                 BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"/>
         <Button x:Name="CleanReset" DockPanel.Dock="Right" Content="Очистить данные Claude" Style="{StaticResource QuietButton}"
                 BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"/>
+        <Button x:Name="ClaudePolicy" DockPanel.Dock="Right" Content="Отключить автообновление Claude" Style="{StaticResource QuietButton}"
+                BorderBrush="Transparent" VerticalAlignment="Top" Margin="12,0,0,0"
+                ToolTip="Политика Windows отключает автообновление Claude Desktop для всех пользователей этого ПК"/>
         <Ellipse DockPanel.Dock="Left" Width="7" Height="7" Fill="{Binding ElementName=BannerLabel, Path=Foreground}"
                  VerticalAlignment="Top" Margin="2,15,8,0"/>
         <TextBox x:Name="Message" IsReadOnly="True" IsReadOnlyCaretVisible="True" TextWrapping="Wrap"

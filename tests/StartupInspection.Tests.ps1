@@ -133,6 +133,22 @@ $script:engine = $null
 $script:tailscaleState = $null
 $ui.Transport.SelectedIndex = 0
 
+$script:claudeUpdatesDisabled = $false
+Update-View
+if ($ui.ClaudePolicy.Content -ne 'Отключить автообновление Claude' -or -not $ui.ClaudePolicy.IsEnabled) {
+    throw 'The auto-update toggle did not offer to disable Claude auto-updates.'
+}
+$script:claudeUpdatesDisabled = $true
+Update-View
+if ($ui.ClaudePolicy.Content -ne 'Вернуть автообновление Claude') {
+    throw 'The disabled auto-update policy did not offer to restore auto-updates.'
+}
+$script:updatePolicyJob = [pscustomobject]@{ Process = [pscustomobject]@{ HasExited = $false } }
+Update-View
+if ($ui.ClaudePolicy.IsEnabled) { throw 'A pending policy change did not block the toggle.' }
+$script:updatePolicyJob = $null
+$script:claudeUpdatesDisabled = $false
+
 $onClose = New-InspectionFixture ([DateTime]::UtcNow)
 $script:policy = $onClose
 $script:closed = $false

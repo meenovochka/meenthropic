@@ -259,6 +259,12 @@ namespace Meenthropic {
                 ReadSession(args, offset + 1, options, "ClaudeWatchEvent");
                 return;
             }
+            if (action == "UpdatePolicy" && remaining == 1) {
+                string value = args[offset + 1];
+                if (value != "Disable" && value != "Enable") throw new ArgumentException("Unknown guard operation.");
+                options["ClaudeUpdates"] = value;
+                return;
+            }
             if (action == "Release" && remaining <= 1) {
                 if (remaining == 0) return;
                 string value = args[offset + 1];

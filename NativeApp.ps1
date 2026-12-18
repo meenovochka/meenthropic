@@ -13,7 +13,7 @@ $ui = @{}
 foreach ($name in @('LockButton', 'Browse', 'ProfilePath', 'Connect', 'Release', 'GuardStatus', 'DnsStatus',
     'HttpsStatus', 'ClaudeStatus', 'ProxyStatus', 'ConnectStatus', 'Message', 'Probe', 'Launch', 'Terminate', 'OpenLog',
     'ConnectionBanner', 'BannerTitle', 'BannerDescription', 'BannerIcon', 'CleanReset', 'Transport', 'BannerLabel',
-    'WireGuardOptions', 'TailscaleOptions', 'ExitNode', 'TailscaleLogin', 'TailscaleStatus')) {
+    'WireGuardOptions', 'TailscaleOptions', 'ExitNode', 'TailscaleLogin', 'TailscaleStatus', 'ClaudePolicy')) {
     $ui[$name] = $window.FindName($name)
 }
 
@@ -47,6 +47,10 @@ $script:connectionFailed = $false
 $script:manuallyBlocked = $false
 $script:lastProbe = [DateTime]::MinValue
 $script:stopJob = $null
+$script:updatePolicyJob = $null
+$script:claudeUpdatesDisabled = $false
+$script:versionCheck = [DateTime]::MinValue
+$script:versionChanged = $null
 $script:claudePackage = $null
 $script:claudeJob = $null
 $script:claudeWatchName = ''
@@ -70,7 +74,8 @@ if (Test-Path -LiteralPath $configPath -PathType Leaf) {
 
 function Update-View {
     $changingPolicy = $script:policy -and $script:policy.Action -ne 'Inspect'
-    $busy = $script:exiting -or $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or $null -ne $script:stopJob
+    $busy = $script:exiting -or $script:startingConnection -or $script:recoveringNetwork -or $changingPolicy -or
+        $null -ne $script:stopJob -or $null -ne $script:updatePolicyJob
     $running = $null -ne $script:engine
     $usingTailscale = $ui.Transport.SelectedIndex -eq 1
     $tail = $script:tailscaleState
@@ -126,6 +131,13 @@ function Update-View {
     } else { 'Запустить Claude' }
     $ui.Terminate.IsEnabled = -not $busy -and $claudeState.CanStop
     $ui.CleanReset.IsEnabled = -not $busy
+    $ui.ClaudePolicy.IsEnabled = -not $busy
+    $ui.ClaudePolicy.Content = if ($script:claudeUpdatesDisabled) { 'Вернуть автообновление Claude' } else { 'Отключить автообновление Claude' }
+    $ui.ClaudePolicy.ToolTip = if ($script:claudeUpdatesDisabled) {
+        'Политика Windows отключает автообновление Claude Desktop для всех пользователей этого ПК. Нажмите, чтобы вернуть автообновление.'
+    } else {
+        'Политика Windows отключит автообновление Claude Desktop для всех пользователей этого ПК. Потребуется подтверждение UAC.'
+    }
 
     $tone, $title, $description = if ($script:exiting) {
         'Busy', 'Завершаем работу', 'Закрываем Claude и восстанавливаем настройки сети.'
@@ -397,7 +409,11 @@ function Read-Policy {
             $ui.Message.Text = 'Защита завершена, системная политика DNS восстановлена.'
             if ($script:exiting) { Complete-AppExit }
         } elseif ($script:guard.HasRules) {
-            $ui.Message.Text = 'Найдены правила предыдущего сеанса. Подготовьте подключение или завершите защиту.'
+            $ui.Message.Text = if ($script:versionChanged) {
+                'Claude обновился до версии ' + $script:versionChanged + '. Правила защиты указывали на старую версию. Подготовьте подключение заново или завершите защиту.'
+            } else {
+                'Найдены правила предыдущего сеанса. Подготовьте подключение или завершите защиту.'
+            }
         } elseif ($script:guard.Locked) {
             $ui.Message.Text = 'Постоянная защита Claude активна. Подготовьте подключение для защищённого сеанса.'
         } elseif ($script:connectionFailed -and -not $script:engine) {
@@ -412,6 +428,7 @@ function Read-Policy {
         if ($job.Action -ne 'Inspect') { $script:connectionFailed = $true }
         if ($script:exiting) { Cancel-AppExit $_.Exception.Message } else { $ui.Message.Text = $_.Exception.Message }
     } finally {
+        if ($job.Action -eq 'Inspect') { $script:versionChanged = $null }
         if ($job.Reply) { $job.Reply.Dispose() }
         $job.Process.Dispose()
         Update-View
@@ -462,6 +479,57 @@ function Read-ClaudeTermination {
     finally {
         $job.Reply.Dispose()
         $job.Process.Dispose()
+    }
+}
+
+function Test-ClaudeUpdatePolicy {
+    try {
+        $item = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Policies\Claude' -Name 'disableAutoUpdates' -ErrorAction SilentlyContinue
+        if (-not $item) { return $false }
+        return [int]$item.disableAutoUpdates -eq 1
+    } catch { return $false }
+}
+
+function Update-ClaudePolicy([switch]$Remove) {
+    if ($script:updatePolicyJob) { throw 'Политика автообновления Claude уже изменяется.' }
+    $mode = if ($Remove) { 'Enable' } else { 'Disable' }
+    $script:updatePolicyJob = Start-GuardRequest @('UpdatePolicy', $mode)
+    $ui.Message.Text = if ($Remove) {
+        'Подтвердите в окне UAC возврат автообновления Claude.'
+    } else {
+        'Подтвердите в окне UAC отключение автообновления Claude.'
+    }
+}
+
+function Read-ClaudeUpdatePolicy {
+    if (-not $script:updatePolicyJob -or -not $script:updatePolicyJob.Process.HasExited) { return }
+    $job = $script:updatePolicyJob
+    $script:updatePolicyJob = $null
+    $intended = -not $script:claudeUpdatesDisabled
+    try {
+        $result = Read-GuardReply $job
+        if ($result.Verified -isnot [bool] -or -not $result.Verified) {
+            if ($result.Error) { throw $result.Error }
+            throw 'Windows не подтвердила изменение политики автообновления Claude.'
+        }
+        if ($result.Updated -isnot [bool] -or -not $result.Updated) {
+            throw 'Windows не подтвердила изменение политики автообновления Claude.'
+        }
+        $script:claudeUpdatesDisabled = Test-ClaudeUpdatePolicy
+        if ($script:claudeUpdatesDisabled -ne $intended) {
+            throw 'Windows не подтвердила новое состояние политики автообновления Claude.'
+        }
+        $ui.Message.Text = if ($script:claudeUpdatesDisabled) {
+            'Автообновление Claude отключено политикой Windows для всех пользователей этого ПК.'
+        } else {
+            'Автообновление Claude возвращено. После обновления Claude потребуется повторная подготовка защиты.'
+        }
+    } catch {
+        $ui.Message.Text = $_.Exception.Message
+    } finally {
+        $job.Reply.Dispose()
+        $job.Process.Dispose()
+        Update-View
     }
 }
 
@@ -534,7 +602,7 @@ function Cancel-AppExit([string]$Message) {
 function Request-AppExit {
     if ($script:exiting) { return }
     Show-AppWindow
-    if ($script:startingConnection -or $script:recoveringNetwork -or $script:stopJob -or
+    if ($script:startingConnection -or $script:recoveringNetwork -or $script:stopJob -or $script:updatePolicyJob -or
         ($script:policy -and $script:policy.Action -ne 'Inspect')) {
         $ui.Message.Text = 'Дождитесь завершения текущей операции.'
         return
@@ -728,6 +796,12 @@ $ui.CleanReset.Add_Click({
     } catch { $ui.Message.Text = $_.Exception.Message }
     finally { Update-View }
 })
+$ui.ClaudePolicy.Add_Click({
+    try {
+        if ($script:claudeUpdatesDisabled) { Update-ClaudePolicy -Remove } else { Update-ClaudePolicy }
+    } catch { $ui.Message.Text = $_.Exception.Message }
+    Update-View
+})
 $ui.Release.Add_Click({
     try {
         if ($ui.Transport.SelectedIndex -eq 1 -and $script:engine -and -not $script:tailscaleArmed -and
@@ -788,6 +862,7 @@ $timer.Add_Tick({
     if ($script:closing) { return }
     Read-Probe
     Read-ClaudeTermination
+    Read-ClaudeUpdatePolicy
     if ($script:closing) { return }
     if ($script:engine) {
         if ($script:engine.Process.HasExited) {
@@ -814,6 +889,22 @@ $timer.Add_Tick({
                 ($ui.Transport.SelectedIndex -eq 0 -or ($script:tailscaleArmed -and $script:tailscaleState -and $script:tailscaleState.Ready)) -and
                 ([DateTime]::UtcNow - $script:lastProbe).TotalSeconds -ge 35) { Start-Probe }
         }
+    }
+    if ($script:guard -and $script:guard.Armed -and $script:engine -and -not $script:policy -and
+        ([DateTime]::UtcNow - $script:versionCheck).TotalSeconds -ge 5) {
+        $script:versionCheck = [DateTime]::UtcNow
+        try {
+            $package = Get-ClaudePackage
+            if ($package.Version -ne $script:guard.Version) {
+                $script:claudePackage = $package
+                $script:launched = $false
+                $script:manuallyBlocked = $false
+                $script:versionChanged = $package.Version
+                $ui.Message.Text = 'Claude обновился. Правила защиты указывали на старую версию. Обновляю состояние Windows.'
+                try { Lock-Client } catch { }
+                Invoke-Policy Inspect
+            }
+        } catch { }
     }
     if ($script:recoveringNetwork -and (-not $script:claudeWatchReady.WaitOne(0) -or
             [DateTime]::UtcNow - $script:recoveringNetwork -ge [TimeSpan]::FromSeconds(70))) {
@@ -858,5 +949,6 @@ function Start-MeenthropicWindow {
     }
 }
 
+try { $script:claudeUpdatesDisabled = Test-ClaudeUpdatePolicy } catch { $script:claudeUpdatesDisabled = $false }
 Update-ProfileHint
 Start-MeenthropicWindow

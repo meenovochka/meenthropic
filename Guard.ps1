@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('Inspect', 'Arm', 'Release', 'Recover', 'Protect', 'Uninstall')][string]$Action = 'Inspect',
+    [ValidateSet('Inspect', 'Arm', 'Release', 'Recover', 'Protect', 'Uninstall', 'UpdatePolicy')][string]$Action = 'Inspect',
     [switch]$Worker,
     [switch]$Recovery,
     [int]$LauncherPid,
@@ -7,7 +7,8 @@
     [int]$EnginePid,
     [long]$EngineStart,
     [ValidatePattern('^Local\\meenthropic-claude-[a-f0-9]{32}$')][string]$ClaudeWatchEvent,
-    [string]$EnginePath
+    [string]$EnginePath,
+    [ValidateSet('Disable', 'Enable')][string]$ClaudeUpdates = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -122,6 +123,23 @@ function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Разрешите meenthropic изменение правил через окно UAC.'
+    }
+}
+
+function Set-ClaudeUpdatePolicy([ValidateSet('Disable', 'Enable')][string]$Mode, [string]$Path = 'HKLM:\SOFTWARE\Policies\Claude') {
+    if ($Mode -eq 'Disable') {
+        if (-not (Test-Path -LiteralPath $Path)) { [void](New-Item -Path $Path -Force) }
+        [void](New-ItemProperty -LiteralPath $Path -Name 'disableAutoUpdates' -PropertyType DWord -Value 1 -Force)
+        if ([int](Get-ItemProperty -LiteralPath $Path -Name 'disableAutoUpdates').disableAutoUpdates -ne 1) {
+            throw 'Windows не подтвердила политику отключения автообновления Claude.'
+        }
+        return
+    }
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Remove-ItemProperty -LiteralPath $Path -Name 'disableAutoUpdates' -ErrorAction SilentlyContinue
+    $item = Get-Item -LiteralPath $Path
+    if (@($item.GetValueNames() | Where-Object { $_ }).Count -eq 0 -and @($item.GetSubKeyNames()).Count -eq 0) {
+        Remove-Item -LiteralPath $Path
     }
 }
 
@@ -314,7 +332,10 @@ function Invoke-Guard {
 
 try {
     if ($Action -ne 'Inspect') { Assert-Administrator }
-    if ($Action -ne 'Inspect' -and -not $Worker) {
+    if ($Action -eq 'UpdatePolicy') {
+        Set-ClaudeUpdatePolicy $ClaudeUpdates
+        $resultData = [ordered]@{ Updated = $true; Verified = $true; Error = '' }
+    } elseif ($Action -ne 'Inspect' -and -not $Worker) {
         $extra = @()
         if ($Recovery) { $extra = @('Recovery') }
         if ($Action -eq 'Arm' -and $ClaudeWatchEvent) {

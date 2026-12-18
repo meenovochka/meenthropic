@@ -9,12 +9,39 @@ $guardScript = [Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $appRoot 'Guard.ps1'), [ref]$parseTokens, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
 foreach ($name in 'Get-GuardSpec', 'Get-ExpectedRules', 'Get-StandaloneExpectedRules', 'Get-GuardSnapshot',
-                  'Test-ProfilesEnabled', 'Get-PersistentExpectedRules', 'Test-PersistentProtection', 'New-DeferredCleanup') {
+                  'Test-ProfilesEnabled', 'Get-PersistentExpectedRules', 'Test-PersistentProtection', 'New-DeferredCleanup',
+                  'Set-ClaudeUpdatePolicy') {
     $definition = $guardScript.Find({
         param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
     . ([ScriptBlock]::Create($definition.Extent.Text))
+}
+
+$policyRoot = 'HKCU:\SOFTWARE\meenthropic-updatepolicy-' + [guid]::NewGuid().ToString('N')
+try {
+    Set-ClaudeUpdatePolicy 'Disable' $policyRoot
+    if ([int](Get-ItemProperty -LiteralPath $policyRoot -Name 'disableAutoUpdates').disableAutoUpdates -ne 1) {
+        throw 'Set-ClaudeUpdatePolicy Disable did not write the DWORD policy value.'
+    }
+    Set-ClaudeUpdatePolicy 'Disable' $policyRoot
+    if ([int](Get-ItemProperty -LiteralPath $policyRoot -Name 'disableAutoUpdates').disableAutoUpdates -ne 1) {
+        throw 'A repeated Disable did not keep the policy value.'
+    }
+    [void](New-ItemProperty -LiteralPath $policyRoot -Name 'otherPolicy' -PropertyType DWord -Value 2 -Force)
+    Set-ClaudeUpdatePolicy 'Enable' $policyRoot
+    $names = @((Get-Item -LiteralPath $policyRoot).GetValueNames() | Where-Object { $_ })
+    if ($names.Count -ne 1 -or $names[0] -ne 'otherPolicy' -or
+        [int](Get-ItemProperty -LiteralPath $policyRoot -Name 'otherPolicy').otherPolicy -ne 2) {
+        throw 'Enable did not remove only the disableAutoUpdates value and keep the foreign policy intact.'
+    }
+    Remove-ItemProperty -LiteralPath $policyRoot -Name 'otherPolicy'
+    Set-ClaudeUpdatePolicy 'Enable' $policyRoot
+    if (Test-Path -LiteralPath $policyRoot) { throw 'Enable left an empty policy key behind.' }
+    Set-ClaudeUpdatePolicy 'Enable' $policyRoot
+    'Claude update policy Disable/Enable wrote the DWORD, stayed idempotent and removed only its own key.'
+} finally {
+    if (Test-Path -LiteralPath $policyRoot) { Remove-Item -LiteralPath $policyRoot -Recurse -Force }
 }
 
 $script:store = @()
