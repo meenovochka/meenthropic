@@ -154,13 +154,16 @@ try { Start-Sleep -Seconds 120 } finally { $event.Dispose() }
         $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
         if ($rule) { Remove-NetFirewallRule -InputObject $rule -Confirm:$false }
     }
+    # Cleanup is best-effort: a failure here must never mask the primary result.
     foreach ($nrptName in $nrptNames) {
-        Remove-DnsClientNrptRule -Name $nrptName -Force -Confirm:$false -ErrorAction SilentlyContinue
+        try { Remove-DnsClientNrptRule -Name $nrptName -Force -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     }
     foreach ($rule in @(Get-DnsClientNrptRule | Where-Object { $_.Comment -eq $foreignMarker })) {
-        Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false
+        try { Remove-DnsClientNrptRule -Name $rule.Name -Force -Confirm:$false -ErrorAction SilentlyContinue } catch { }
     }
-    foreach ($file in $fixtureProgram, $watchScript) { [IO.File]::Delete($file) }
-    [IO.Directory]::Delete($temp)
+    foreach ($file in $fixtureProgram, $watchScript) {
+        try { [IO.File]::Delete($file) } catch { }
+    }
+    try { [IO.Directory]::Delete($temp) } catch { }
 }
 'Windows Task Scheduler, live watcher crash, previous-boot recovery with a new client, persistent protection survival and scoped Firewall/NRPT cleanup passed.'
