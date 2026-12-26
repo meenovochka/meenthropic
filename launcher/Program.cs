@@ -11,8 +11,8 @@ using Meenthropic;
 
 [assembly: AssemblyTitle("meenthropic")]
 [assembly: AssemblyProduct("meenthropic")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("v0.1.0-beta.2")]
+[assembly: AssemblyVersion("0.8.0.0")]
+[assembly: AssemblyInformationalVersion("v0.8.0")]
 
 internal static class Program
 {
